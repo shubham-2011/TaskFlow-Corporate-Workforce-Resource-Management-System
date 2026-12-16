@@ -1,0 +1,120 @@
+# TaskFlow Testing Strategy
+
+## Goals
+
+Verify business behavior, data persistence, authorization boundaries, and recoverable errors. Tests should establish outcomes rather than merely mirror implementation details.
+
+## Test layers
+
+| Layer | Scope | Suggested tools |
+| --- | --- | --- |
+| Unit | Pure validation, task transitions, version/conflict mapping, permission rules | Node test runner/Jest/Vitest |
+| Integration | Express routes + MongoDB models + auth + indexes | Supertest with isolated test database or MongoDB memory server |
+| Component | Forms, loading/empty/error states, task interactions | React Testing Library |
+| End-to-end | Register/login, create project/task, update, conflict recovery | Playwright or Cypress |
+| Manual exploratory | Responsive UX, keyboard accessibility, deploy configuration | Browser + documented checklist |
+
+Use tools already present in the project; do not add multiple overlapping test frameworks.
+
+## Required test cases
+
+### Authentication
+
+- Valid registration creates a user with a password hash (not plaintext).
+- Duplicate normalized email is rejected.
+- Invalid email/password payload is rejected.
+- Valid login succeeds; invalid credentials receive generic failure.
+- Missing, malformed, expired, or invalidated credentials cannot access protected routes.
+- Logout follows the chosen credential invalidation semantics.
+
+### CRUD and database validation
+
+- Create task with valid required fields persists and returns expected fields.
+- Missing/oversized title, invalid status/priority/date, and malformed IDs are rejected.
+- Read/list returns only workspace-authorized data.
+- Update changes allowed fields and increments version.
+- Delete/archive behaves as documented.
+- Database validation and unique indexes are exercised, not just mocked.
+
+### Authorization
+
+- Member cannot access another workspace's projects/tasks/activities.
+- Member cannot change owner-only settings or membership.
+- Assignee must be a member of the task workspace.
+- Client-supplied workspace/creator/role/version fields cannot bypass permissions.
+
+### Concurrency
+
+1. Create a task at version `v`.
+2. Send two independent update requests both with `expectedVersion=v`.
+3. Assert exactly one succeeds and returns version `v+1`.
+4. Assert the other returns `409 VERSION_CONFLICT`.
+5. Assert stored task reflects the successful update only.
+6. Fetch latest task and verify client recovery path preserves draft for review.
+
+Run against MongoDB behavior that supports the conditional atomic update, not only a mocked service.
+
+### Idempotency (if implemented)
+
+- First key/payload creates one task.
+- Same actor, scope, key, and payload returns the original outcome.
+- Same key with different payload is rejected.
+- Concurrent requests with the same key do not create duplicates.
+- Expired key can be reused according to documented policy.
+
+### Activity
+
+- Create and meaningful updates create actor/timestamp/field-change entries.
+- No-op update behavior is consistent (no activity or explicit no-op event).
+- Unauthorized and failed stale updates do not create success-shaped activity.
+- Transaction failure does not leave task/activity inconsistent where transaction support is promised.
+
+### Pagination, search, filters
+
+- Page bounds and max limit are enforced.
+- Search is scoped to authorized workspace.
+- Status/priority/assignee/date filters combine correctly.
+- Sorting uses an allowlist and stable tie-breaker.
+- Empty results and invalid filters return expected shapes.
+
+### Error handling
+
+- Validation, unauthorized, forbidden/not-found, conflict, rate-limit, and unexpected errors have stable codes/statuses.
+- Unexpected errors do not leak stack traces or secrets.
+- Request ID is present for diagnostics.
+
+## Frontend tests
+
+- Form validation and submission state.
+- API error rendering without losing user input.
+- Empty/loading/error states for dashboard and project views.
+- Task filters and search interaction.
+- Conflict banner and refresh/review action after 409.
+- Keyboard navigation and accessible labels on modal/forms.
+
+## E2E critical path
+
+1. Register/login.
+2. Create project.
+3. Create and assign task with priority and due date.
+4. Change task status and verify dashboard/list updates.
+5. Search/filter task.
+6. Simulate stale update and resolve conflict.
+7. Verify activity history.
+8. Confirm another user cannot access that workspace's task.
+
+## Test data and isolation
+
+- Use a separate test database and deterministic fixtures.
+- Clear state between tests; do not depend on execution order.
+- Avoid using production credentials/data.
+- Include both authorized and cross-tenant actors.
+- Keep concurrency test requests genuinely independent.
+
+## Release gate
+
+- [ ] Lint/type checks pass, if configured.
+- [ ] Unit and focused integration tests pass.
+- [ ] Auth, CRUD, authorization, conflict, and activity cases pass.
+- [ ] E2E core workflow passes or a manual run is documented.
+- [ ] Known limitations and untested behavior are disclosed.
