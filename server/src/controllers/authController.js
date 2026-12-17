@@ -1,7 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import { AuditEvent } from '../models/AuditEvent.js';
 import { BootstrapState } from '../models/BootstrapState.js';
 import { Membership } from '../models/Membership.js';
+import { MemberInvitation } from '../models/MemberInvitation.js';
+import { PasswordResetToken } from '../models/PasswordResetToken.js';
 import { Session } from '../models/Session.js';
 import { User } from '../models/User.js';
 import { Workspace } from '../models/Workspace.js';
@@ -16,6 +19,12 @@ import { createCsrfToken, isValidCsrfToken } from '../lib/csrfToken.js';
 import { hashPassword, verifyPassword } from '../lib/passwords.js';
 import { createSession, hashRefreshToken, makeRefreshToken } from '../lib/tokens.js';
 import { env } from '../config/env.js';
+import { assertActiveWorkspaceManager } from '../services/membershipPolicy.js';
+import {
+  addEmailToAvailabilityFilter,
+  isEmailAvailable,
+} from '../services/emailAvailabilityService.js';
+import { assertEmailConfigured, sendPasswordResetEmail } from '../services/emailService.js';
 
 const csrfCookieOptions = {
   httpOnly: false,
@@ -64,6 +73,16 @@ export function getCsrfToken(req, res) {
   if (!isValidCsrfToken(token)) token = createCsrfToken();
   res.cookie(CSRF_COOKIE, token, csrfCookieOptions);
   return res.json({ data: { csrfToken: token } });
+}
+
+export async function checkEmailAvailability(req, res, next) {
+  try {
+    const available = await isEmailAvailable(req.validatedBody.email);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ data: { available } });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export async function register(req, res, next) {
@@ -132,6 +151,7 @@ export async function register(req, res, next) {
       });
     }
 
+    await addEmailToAvailabilityFilter(email);
     await setAuthCookies(
       res,
       created.user._id,
@@ -178,6 +198,91 @@ export async function login(req, res, next) {
 
     await setAuthCookies(res, user._id, created.session._id, created.refreshToken);
     return res.json({ data: { user: publicUser(user) } });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function acceptInvitation(req, res, next) {
+  try {
+    const { token, password } = req.validatedBody;
+    const tokenHash = hashRefreshToken(token);
+    const passwordHash = await hashPassword(password);
+    let acceptedUser;
+
+    await transaction(async (mongoSession) => {
+      const invitation = await MemberInvitation.findOne({
+        tokenHash,
+        status: 'pending',
+        expiresAt: { $gt: new Date() },
+      })
+        .select('+tokenHash')
+        .session(mongoSession);
+      if (!invitation) {
+        throw new ApiError(400, 'INVITATION_INVALID', 'This invitation is invalid or has expired');
+      }
+
+      if (await User.exists({ email: invitation.email }).session(mongoSession)) {
+        throw new ApiError(
+          409,
+          'ACCOUNT_ALREADY_EXISTS',
+          'This email already has an account. Ask the workspace admin to add the existing account.',
+        );
+      }
+      await assertActiveWorkspaceManager({
+        workspaceId: invitation.workspaceId,
+        managerId: invitation.managerId,
+        session: mongoSession,
+      });
+
+      const [user] = await User.create(
+        [{ name: invitation.name, email: invitation.email, passwordHash }],
+        { session: mongoSession },
+      );
+      await Membership.create(
+        [
+          {
+            workspaceId: invitation.workspaceId,
+            userId: user._id,
+            role: invitation.role,
+            managerId: invitation.managerId,
+            jobTitle: invitation.jobTitle,
+          },
+        ],
+        { session: mongoSession },
+      );
+
+      const consumed = await MemberInvitation.findOneAndUpdate(
+        {
+          _id: invitation._id,
+          tokenHash,
+          status: 'pending',
+          expiresAt: { $gt: new Date() },
+        },
+        {
+          $set: { status: 'accepted', acceptedAt: new Date(), tokenHash: null },
+        },
+        { returnDocument: 'after', session: mongoSession },
+      );
+      if (!consumed) {
+        throw new ApiError(409, 'INVITATION_ALREADY_USED', 'This invitation has already been used');
+      }
+
+      await AuditEvent.create(
+        [
+          {
+            actorId: user._id,
+            workspaceId: invitation.workspaceId,
+            action: 'workspace.invitation_accepted',
+          },
+        ],
+        { session: mongoSession },
+      );
+      acceptedUser = publicUser(user);
+    });
+
+    await addEmailToAvailabilityFilter(acceptedUser.email);
+    return res.status(201).json({ data: { user: acceptedUser } });
   } catch (error) {
     return next(error);
   }
@@ -293,4 +398,120 @@ export async function logout(req, res, next) {
 
 export function currentUser(req, res) {
   return res.json({ data: { user: publicUser(req.user) } });
+}
+
+export async function updateProfile(req, res, next) {
+  try {
+    const { name, email, currentPassword } = req.validatedBody;
+    const user = await User.findById(req.auth.userId).select('+passwordHash');
+    if (!user || !(await verifyPassword(user.passwordHash, currentPassword))) {
+      throw invalidCredentials();
+    }
+
+    user.name = name;
+    user.email = email;
+    await user.save();
+    await AuditEvent.create({
+      actorId: user._id,
+      workspaceId: null,
+      action: 'auth.profile_updated',
+    });
+    await addEmailToAvailabilityFilter(email);
+    return res.json({ data: { user: publicUser(user) } });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function changePassword(req, res, next) {
+  try {
+    const { currentPassword, newPassword } = req.validatedBody;
+    const user = await User.findById(req.auth.userId).select('+passwordHash');
+    if (!user || !(await verifyPassword(user.passwordHash, currentPassword))) {
+      throw invalidCredentials();
+    }
+    user.passwordHash = await hashPassword(newPassword);
+    await user.save();
+    await Session.updateMany(
+      { userId: user._id, _id: { $ne: req.auth.sessionId }, revokedAt: null },
+      { $set: { revokedAt: new Date() } },
+    );
+    await AuditEvent.create({
+      actorId: user._id,
+      workspaceId: null,
+      action: 'auth.password_changed',
+    });
+    return res.status(204).end();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function requestPasswordReset(req, res, next) {
+  try {
+    assertEmailConfigured();
+    const email = req.validatedBody.email;
+    const user = await User.findOne({ email, disabledAt: null }).select('_id email');
+    if (user) {
+      const token = randomBytes(32).toString('base64url');
+      const tokenHash = createHash('sha256').update(token).digest('hex');
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+      await PasswordResetToken.findOneAndUpdate(
+        { userId: user._id },
+        { userId: user._id, tokenHash, expiresAt },
+        { upsert: true, setDefaultsOnInsert: true },
+      );
+      const resetUrl = new URL('/reset-password', env.APP_ORIGIN);
+      resetUrl.searchParams.set('token', token);
+      try {
+        await sendPasswordResetEmail(user.email, resetUrl.toString());
+      } catch (error) {
+        await PasswordResetToken.deleteOne({ userId: user._id, tokenHash });
+        console.error({ message: 'Password reset email delivery failed', error });
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(202).json({
+      data: { message: 'If an account exists for that email, password reset instructions will be sent.' },
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function resetPassword(req, res, next) {
+  try {
+    const { token, password } = req.validatedBody;
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    await transaction(async (mongoSession) => {
+      const resetToken = await PasswordResetToken.findOneAndDelete({
+        tokenHash,
+        expiresAt: { $gt: new Date() },
+      }).session(mongoSession);
+      if (!resetToken) {
+        throw new ApiError(400, 'RESET_TOKEN_INVALID', 'This password reset link is invalid or expired');
+      }
+      const user = await User.findOne({ _id: resetToken.userId, disabledAt: null }).session(mongoSession);
+      if (!user) {
+        throw new ApiError(400, 'RESET_TOKEN_INVALID', 'This password reset link is invalid or expired');
+      }
+      user.passwordHash = await hashPassword(password);
+      await user.save({ session: mongoSession });
+      await Session.updateMany(
+        { userId: user._id, revokedAt: null },
+        { $set: { revokedAt: new Date() } },
+        { session: mongoSession },
+      );
+      await AuditEvent.create(
+        [{ actorId: user._id, workspaceId: null, action: 'auth.password_reset' }],
+        { session: mongoSession },
+      );
+      await PasswordResetToken.deleteMany({ userId: user._id }, { session: mongoSession });
+    });
+    clearAuthCookies(res);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(204).end();
+  } catch (error) {
+    return next(error);
+  }
 }

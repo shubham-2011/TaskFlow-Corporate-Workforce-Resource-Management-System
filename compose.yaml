@@ -34,6 +34,12 @@ services:
       APP_ORIGIN: http://127.0.0.1:5173
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the root .env file}
       CSRF_SECRET: ${CSRF_SECRET:?Set CSRF_SECRET in the root .env file}
+      SMTP_HOST: ${SMTP_HOST-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER-}
+      SMTP_PASS: ${SMTP_PASS-}
+      SMTP_FROM: ${SMTP_FROM-}
     ports:
       - "127.0.0.1:4000:4000"
     volumes:

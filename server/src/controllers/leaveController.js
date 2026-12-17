@@ -19,6 +19,7 @@ export async function listLeaveRequestsController(req, res, next) {
     const result = await listLeaveRequests({
       workspaceId: req.params.workspaceId,
       userId: req.auth.userId,
+      role: req.membership.role,
       filters: req.validatedQuery,
     });
     return res.json({
@@ -50,6 +51,7 @@ export async function getLeaveRequestController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
     });
     setVersionEtag(res, 'leave', request._id, request.version);
     return res.json({ data: request });
@@ -79,6 +81,7 @@ export async function approveLeaveRequestController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
       ifMatch: req.get('If-Match'),
       decision: 'approve',
       reason: req.validatedBody.reason,
@@ -96,6 +99,7 @@ export async function rejectLeaveRequestController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
       ifMatch: req.get('If-Match'),
       decision: 'reject',
       reason: req.validatedBody.reason,
@@ -113,6 +117,7 @@ export async function cancelLeaveRequestController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
       ifMatch: req.get('If-Match'),
     });
     setVersionEtag(res, 'leave', request._id, request.version);
@@ -128,6 +133,7 @@ export async function getLeaveImpactController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
     });
     return res.json({ data: impact });
   } catch (error) {
@@ -141,6 +147,7 @@ export async function getLeaveEventsController(req, res, next) {
       workspaceId: req.params.workspaceId,
       requestId: req.params.requestId,
       userId: req.auth.userId,
+      role: req.membership.role,
     });
     return res.json({ data: events });
   } catch (error) {

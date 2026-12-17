@@ -9,7 +9,7 @@ Deliver a working, understandable MVP rather than attempting a complete commerci
 | Phase | Deliverable | Priority |
 | --- | --- | --- |
 | 1. Core foundation | Express/MongoDB, auth and sessions, workspace RBAC, project/task workflows, validation, dashboard, responsive UI, focused tests | P0 |
-| 2. Resource operations | Resource request lifecycle, manager approval, IT availability review, asset inventory/allocation, approval history | P1 |
+| 2. Resource operations | Resource request lifecycle, manager approval, IT availability review, explicit fulfilment, approval history | P1 |
 | 3. Reliability | Atomic asset/licence allocation, transactions, audit logs, notifications, conflict recovery, caching only where measured | P1 |
 | 4. Extended modules | Licences, procurement/finance, advanced analytics, CSV export, background jobs and additional security controls | P2 |
 
@@ -17,11 +17,11 @@ Phase 1 must be dependable before work expands into later phases. Redis and Bull
 
 ## Implementation status
 
-- **Core foundation:** Express, MongoDB, cookie-based authentication with refresh sessions, CSRF, workspace membership, and role checks are implemented.
+- **Core foundation:** Express, MongoDB, cookie-based authentication with refresh sessions, CSRF, workspace membership, role checks, and single-use password-setup invitations are implemented.
 - **Projects/tasks:** Workspace-scoped project and task APIs, pagination/filtering, member validation, activity events, soft archiving, and version-checked updates are implemented.
-- **Dashboard:** Role-scoped database counts and a responsive project/task workspace UI are implemented; API tests, client lint, and production build pass.
-- **Corporate workflows:** Employee-to-manager links, private leave requests, manager approval/rejection, overlap prevention, and leave impact analysis are implemented at the API layer.
-- **Later phases:** Resource-request approvals, asset allocation, leave schedules/balances, handovers, workload, approval delegation, licences, finance, notifications, Redis/BullMQ workers, and advanced reporting remain incomplete.
+- **Dashboard/team/leave:** Role-scoped counts, route-specific project/task/team/leave views, super-admin-only project creation, manager hierarchy controls, private leave review/impact, and ETag-protected task reassignment are implemented; managers can reassign tasks only to their direct reports (and project members for project tasks), and cannot create projects/tasks or edit task details/status. Feedback ratings are also available under Performance. Verify the latest API tests, client lint, and production build before release.
+- **Corporate workflows:** Employee-to-manager links, private leave requests, manager approval/rejection, overlap prevention, and task-impact review are implemented. Leave approval never reassigns tasks automatically.
+- **Resource requests:** The MVP request, manager/IT decision, audit-history, and fulfilment flow is implemented. Full asset allocation, procurement, leave schedules/balances, formal assignment history/handovers, workload estimates, due-soon escalation, approval delegation, licences, finance, notifications, Redis/BullMQ workers, and advanced reporting remain incomplete.
 
 Update this status only after the relevant tests and build commands pass.
 

@@ -36,10 +36,13 @@ This is a design checklist, not a penetration test or a claim that an implementa
 
 ## Authorization model
 
-MVP roles:
+Workspace roles:
 
-- `owner`: manage workspace and membership; all project/task operations.
-- `member`: read workspace/project data and create/update permitted tasks.
+- `super_admin`: create projects and manage workspace roles/members.
+- `owner`: manage existing projects and tasks.
+- `manager`: manage direct-report hierarchy, review assigned leave, view authorized analytics, and reassign accessible tasks only to direct employee reports (project tasks also require project membership); cannot create projects/tasks or edit task details/status.
+- `employee`: create own tasks and update tasks they created or are assigned, subject to project membership.
+- `it_admin`, `procurement`, and `finance`: reserve for future resource workflows; do not grant them until the corresponding service-level policies exist.
 
 For every request:
 

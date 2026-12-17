@@ -6,7 +6,7 @@
 **Target:** Small software teams that need to coordinate both work and the resources required to complete it.  
 **Core promise:** Connect task ownership and progress with transparent resource requests, approvals, and fulfilment tracking.
 
-The product direction now includes resource requests, which expands the original task-management scope. The workspace currently contains planning material but no application source. This document defines a product hypothesis; it does not claim that customer interviews or market validation have been completed.
+The product direction includes resource requests, which expand the task-management scope. The current application implements projects, tasks, workspace roles, and leave-impact review; resource requests and fulfilment remain planned work. This document defines a product hypothesis and does not claim customer interviews or market validation.
 
 ## Problem and hypothesis
 

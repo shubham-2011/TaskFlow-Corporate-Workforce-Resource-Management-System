@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, afterEach, before, describe, it } from 'node:test';
 
 process.env.NODE_ENV = 'test';
@@ -16,9 +17,12 @@ const [{ default: mongoose }, { MongoMemoryReplSet }, { default: request }, { cr
   ]);
 const { AuditEvent } = await import('../src/models/AuditEvent.js');
 const { Membership } = await import('../src/models/Membership.js');
+const { MemberInvitation } = await import('../src/models/MemberInvitation.js');
+const { PasswordResetToken } = await import('../src/models/PasswordResetToken.js');
 const { Session } = await import('../src/models/Session.js');
 const { User } = await import('../src/models/User.js');
 const { Workspace } = await import('../src/models/Workspace.js');
+const { EncodedBloomFilter } = await import('../src/lib/encodedBloomFilter.js');
 
 const app = createApp();
 const origin = process.env.APP_ORIGIN;
@@ -77,6 +81,34 @@ after(async () => {
 });
 
 describe('authentication API', () => {
+  it('checks email availability using the encoded Bloom filter and exact-confirms possible matches', async () => {
+    const filter = new EncodedBloomFilter({ capacity: 100 });
+    filter.add('Person@Example.com');
+    const restoredFilter = EncodedBloomFilter.decode(filter.encode());
+    assert.equal(restoredFilter.mightContain('person@example.com'), true);
+
+    const agent = request.agent(app);
+    const csrf = await csrfToken(agent);
+    const email = 'bloom-check@example.com';
+    const initialCheck = await protectedPost(
+      agent,
+      '/api/v1/auth/email-availability',
+      csrf,
+      { email },
+    ).expect(200);
+    assert.equal(initialCheck.body.data.available, true);
+    assert.equal(initialCheck.headers['cache-control'], 'no-store');
+
+    await register(agent, csrf, { email, name: 'Bloom Check User' }).expect(201);
+    const registeredCheck = await protectedPost(
+      agent,
+      '/api/v1/auth/email-availability',
+      csrf,
+      { email: email.toUpperCase() },
+    ).expect(200);
+    assert.equal(registeredCheck.body.data.available, false);
+  });
+
   it('registers a user, creates an owner workspace, and never returns the password hash', async () => {
     const agent = request.agent(app);
     const csrf = await csrfToken(agent);
@@ -150,6 +182,108 @@ describe('authentication API', () => {
         role: 'employee',
       }),
     );
+  });
+
+  it('creates a hashed, single-use invitation and activates the account with a new password', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const adminResponse = await register(admin, adminCsrf, {
+      name: 'Workspace Owner',
+      email: 'owner@example.com',
+    }).expect(201);
+    const workspaceId = adminResponse.body.data.workspace.id;
+    const invitationResponse = await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      {
+        name: 'Invited Employee',
+        email: 'invitee@example.com',
+        role: 'employee',
+        managerId: adminResponse.body.data.user.id,
+        jobTitle: 'Operations Analyst',
+      },
+    ).expect(201);
+    assert.equal(invitationResponse.headers['cache-control'], 'no-store');
+    const inviteUrl = new URL(invitationResponse.body.data.invitationUrl);
+    assert.equal(inviteUrl.origin, origin);
+    assert.equal(inviteUrl.pathname, '/accept-invitation');
+    const token = inviteUrl.searchParams.get('token');
+    assert.ok(token);
+    const invitation = await MemberInvitation.findOne({ email: 'invitee@example.com' })
+      .select('+tokenHash');
+    assert.notEqual(invitation.tokenHash, token);
+    assert.equal(await User.exists({ email: 'invitee@example.com' }), null);
+    assert.equal(await Membership.countDocuments({ workspaceId }), 1);
+
+    const recipient = request.agent(app);
+    const recipientCsrf = await csrfToken(recipient);
+    const accepted = await protectedPost(
+      recipient,
+      '/api/v1/auth/accept-invitation',
+      recipientCsrf,
+      { token, password: 'a secure invitation passphrase' },
+    ).expect(201);
+    assert.equal(accepted.body.data.user.name, 'Invited Employee');
+
+    const member = await Membership.findOne({
+      workspaceId,
+      userId: accepted.body.data.user.id,
+    });
+    assert.equal(member.role, 'employee');
+    assert.equal(member.managerId.toString(), adminResponse.body.data.user.id);
+    assert.equal(member.jobTitle, 'Operations Analyst');
+    const consumedInvitation = await MemberInvitation.findById(invitation._id).select('+tokenHash');
+    assert.equal(consumedInvitation.status, 'accepted');
+    assert.equal(consumedInvitation.tokenHash, null);
+
+    await protectedPost(
+      recipient,
+      '/api/v1/auth/accept-invitation',
+      recipientCsrf,
+      { token, password: 'a secure invitation passphrase' },
+    ).expect(400);
+    await protectedPost(recipient, '/api/v1/auth/login', recipientCsrf, {
+      email: 'invitee@example.com',
+      password: 'a secure invitation passphrase',
+    }).expect(200);
+  });
+
+  it('rotates an expired pending invitation when the admin re-adds the email', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const adminResponse = await register(admin, adminCsrf, {
+      name: 'Workspace Owner',
+      email: 'owner@example.com',
+    }).expect(201);
+    const workspaceId = adminResponse.body.data.workspace.id;
+    const path = `/api/v1/workspaces/${workspaceId}/members`;
+    const memberInfo = {
+      name: 'New Employee',
+      email: 'new-employee@example.com',
+      role: 'employee',
+    };
+    const first = await protectedPost(admin, path, adminCsrf, memberInfo).expect(201);
+    const firstToken = new URL(first.body.data.invitationUrl).searchParams.get('token');
+    const invitation = await MemberInvitation.findOne({ email: memberInfo.email });
+    invitation.expiresAt = new Date(Date.now() - 1000);
+    await invitation.save();
+
+    const second = await protectedPost(admin, path, adminCsrf, memberInfo).expect(201);
+    const secondToken = new URL(second.body.data.invitationUrl).searchParams.get('token');
+    assert.notEqual(firstToken, secondToken);
+    assert.equal(await MemberInvitation.countDocuments({ workspaceId, email: memberInfo.email }), 1);
+
+    const recipient = request.agent(app);
+    const recipientCsrf = await csrfToken(recipient);
+    await protectedPost(recipient, '/api/v1/auth/accept-invitation', recipientCsrf, {
+      token: firstToken,
+      password: 'a secure invitation passphrase',
+    }).expect(400);
+    await protectedPost(recipient, '/api/v1/auth/accept-invitation', recipientCsrf, {
+      token: secondToken,
+      password: 'a secure invitation passphrase',
+    }).expect(201);
   });
 
   it('allows only one concurrent initial registration to become super admin', async () => {
@@ -252,6 +386,101 @@ describe('authentication API', () => {
 });
 
 describe('workspace role authorization', () => {
+  it('searches unassigned accounts and lets a super admin approve and later change their role', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const adminResponse = await register(admin, adminCsrf, {
+      name: 'Workspace Admin',
+      email: 'admin@example.com',
+    }).expect(201);
+    const workspaceId = adminResponse.body.data.workspace.id;
+
+    const candidate = request.agent(app);
+    const candidateCsrf = await csrfToken(candidate);
+    await register(candidate, candidateCsrf, {
+      name: 'Morgan Candidate',
+      email: 'morgan.candidate@example.com',
+    }).expect(201);
+
+    const search = await admin
+      .get(`/api/v1/workspaces/${workspaceId}/member-candidates?search=morgan`)
+      .expect(200);
+    assert.deepEqual(
+      search.body.data.map(({ name, email }) => ({ name, email })),
+      [{ name: 'Morgan Candidate', email: 'morgan.candidate@example.com' }],
+    );
+
+    const memberResponse = await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      {
+        email: 'morgan.candidate@example.com',
+        role: 'manager',
+        managerId: adminResponse.body.data.user.id,
+      },
+    ).expect(201);
+    const memberId = memberResponse.body.data.membership.userId;
+    assert.equal(memberResponse.body.data.user.name, 'Morgan Candidate');
+
+    const updatedRole = await admin
+      .patch(`/api/v1/workspaces/${workspaceId}/members/${memberId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ role: 'employee' })
+      .expect(200);
+    assert.equal(updatedRole.body.data.role, 'employee');
+    assert.equal(
+      (await AuditEvent.find({ workspaceId })).some(
+        (event) => event.action === 'workspace.member_role_changed',
+      ),
+      true,
+    );
+    const duplicateMember = await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      {
+        email: 'MORGAN.CANDIDATE@EXAMPLE.COM',
+        role: 'employee',
+      },
+    ).expect(409);
+    assert.equal(duplicateMember.body.error.code, 'MEMBER_ALREADY_EXISTS');
+
+    const noLongerCandidate = await admin
+      .get(`/api/v1/workspaces/${workspaceId}/member-candidates?search=morgan`)
+      .expect(200);
+    assert.deepEqual(noLongerCandidate.body.data, []);
+
+    await candidate
+      .get(`/api/v1/workspaces/${workspaceId}/member-candidates?search=morgan`)
+      .expect(403);
+  });
+
+  it('does not allow task assignment when a workspace member has no assigned role', async () => {
+    const owner = request.agent(app);
+    const csrf = await csrfToken(owner);
+    const registration = await register(owner, csrf, {
+      name: 'Workspace Owner',
+      email: 'owner@example.com',
+    }).expect(201);
+    const workspaceId = registration.body.data.workspace.id;
+    const userId = registration.body.data.user.id;
+
+    await Membership.collection.updateOne(
+      { workspaceId: new mongoose.Types.ObjectId(workspaceId), userId: new mongoose.Types.ObjectId(userId) },
+      { $unset: { role: 1 } },
+    );
+
+    const response = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      csrf,
+      { title: 'Role validation task', assigneeId: userId },
+    ).expect(400);
+    assert.equal(response.body.error.code, 'ASSIGNEE_ROLE_REQUIRED');
+  });
+
   it('allows a super admin to add a member and denies that action to an employee', async () => {
     const admin = request.agent(app);
     const adminCsrf = await csrfToken(admin);
@@ -272,11 +501,144 @@ describe('workspace role authorization', () => {
       admin,
       `/api/workspaces/${workspaceId}/members`,
       adminCsrf,
-      { email: 'member@example.com', role: 'employee' },
+      {
+        email: 'member@example.com',
+        role: 'employee',
+        managerId: adminResponse.body.data.user.id,
+        jobTitle: 'Software Engineer',
+      },
     ).expect(201);
 
     const members = await admin.get(`/api/workspaces/${workspaceId}/members`).expect(200);
     assert.equal(members.body.data.length, 2);
+    const addedMember = members.body.data.find((member) => member.user.email === 'member@example.com');
+    assert.equal(addedMember.managerId, adminResponse.body.data.user.id);
+    assert.equal(addedMember.jobTitle, 'Software Engineer');
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    const managerRegistration = await register(manager, managerCsrf, {
+      name: 'Team Manager',
+      email: 'manager@example.com',
+    }).expect(201);
+    const managerId = managerRegistration.body.data.user.id;
+    await protectedPost(
+      admin,
+      `/api/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      {
+        email: 'manager@example.com',
+        role: 'manager',
+        managerId: adminResponse.body.data.user.id,
+        jobTitle: 'Team Lead',
+      },
+    ).expect(201);
+    const seniorManager = request.agent(app);
+    const seniorManagerCsrf = await csrfToken(seniorManager);
+    const seniorManagerRegistration = await register(seniorManager, seniorManagerCsrf, {
+      name: 'Senior Manager',
+      email: 'senior-manager@example.com',
+    }).expect(201);
+    const seniorManagerId = seniorManagerRegistration.body.data.user.id;
+    await protectedPost(
+      admin,
+      `/api/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      {
+        email: 'senior-manager@example.com',
+        role: 'manager',
+        managerId,
+        jobTitle: 'Department Head',
+      },
+    ).expect(201);
+
+    const managedEmployee = request.agent(app);
+    const managedEmployeeCsrf = await csrfToken(managedEmployee);
+    await register(managedEmployee, managedEmployeeCsrf, {
+      name: 'Manager Report',
+      email: 'manager-report@example.com',
+    }).expect(201);
+    const managerAddedEmployee = await protectedPost(
+      manager,
+      `/api/workspaces/${workspaceId}/members`,
+      managerCsrf,
+      {
+        email: 'manager-report@example.com',
+        role: 'owner',
+        managerId: adminResponse.body.data.user.id,
+      },
+    ).expect(201);
+    assert.equal(managerAddedEmployee.body.data.membership.role, 'employee');
+    assert.equal(managerAddedEmployee.body.data.membership.managerId, managerId);
+
+    await manager
+      .patch(`/api/workspaces/${workspaceId}/members/${managerAddedEmployee.body.data.membership.userId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .send({ jobTitle: 'Developer' })
+      .expect(200);
+    await manager
+      .patch(`/api/workspaces/${workspaceId}/members/${managerAddedEmployee.body.data.membership.userId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .send({ role: 'owner' })
+      .expect(403);
+    await manager
+      .patch(`/api/workspaces/${workspaceId}/members/${managerAddedEmployee.body.data.membership.userId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .send({ managerId: null })
+      .expect(200);
+    const stillWorkspaceMember = await managedEmployee
+      .get(`/api/workspaces/${workspaceId}/members`)
+      .expect(200);
+    assert.ok(stillWorkspaceMember.body.data.some(
+      (member) => member.user.id === managerAddedEmployee.body.data.membership.userId,
+    ));
+
+    await manager
+      .patch(`/api/workspaces/${workspaceId}/members/${addedMember.user.id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .send({ jobTitle: 'Unauthorized report' })
+      .expect(403);
+
+    await admin
+      .patch(`/api/workspaces/${workspaceId}/members/${addedMember.user.id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ managerId, jobTitle: 'Senior Developer' })
+      .expect(200);
+    const updatedMembers = await admin.get(`/api/workspaces/${workspaceId}/members`).expect(200);
+    const updatedEmployee = updatedMembers.body.data.find(
+      (member) => member.user.id === addedMember.user.id,
+    );
+    assert.equal(updatedEmployee.managerId, managerId);
+    assert.equal(updatedEmployee.jobTitle, 'Senior Developer');
+
+    const managerRoleChange = await admin
+      .patch(`/api/workspaces/${workspaceId}/members/${managerId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ role: 'employee' })
+      .expect(409);
+    assert.equal(managerRoleChange.body.error.code, 'MEMBER_HAS_REPORTS');
+
+    const cycle = await admin
+      .patch(`/api/workspaces/${workspaceId}/members/${managerId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ managerId: seniorManagerId })
+      .expect(400);
+    assert.equal(cycle.body.error.code, 'REPORTING_CYCLE');
+
+    const deniedUpdate = await employee
+      .patch(`/api/workspaces/${workspaceId}/members/${addedMember.user.id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .send({ jobTitle: 'Unauthorized title' })
+      .expect(403);
+    assert.equal(deniedUpdate.body.error.code, 'FORBIDDEN');
 
     const denied = await protectedPost(
       employee,
@@ -285,6 +647,86 @@ describe('workspace role authorization', () => {
       { email: 'admin@example.com', role: 'employee' },
     ).expect(403);
     assert.equal(denied.body.error.code, 'FORBIDDEN');
+  });
+
+  it('allows users to update their own profile and password with current-password confirmation', async () => {
+    const user = request.agent(app);
+    const csrf = await csrfToken(user);
+    await register(user, csrf, {
+      name: 'Profile User',
+      email: 'profile@example.com',
+    }).expect(201);
+
+    const otherSession = request.agent(app);
+    const otherCsrf = await csrfToken(otherSession);
+    await protectedPost(otherSession, '/api/auth/login', otherCsrf, {
+      email: 'profile@example.com',
+      password: 'a long test passphrase',
+    }).expect(200);
+
+    const profileUpdate = await user
+      .patch('/api/auth/me')
+      .set('Origin', origin)
+      .set('X-CSRF-Token', csrf)
+      .send({
+        name: 'Updated Profile',
+        email: 'updated-profile@example.com',
+        currentPassword: 'a long test passphrase',
+      })
+      .expect(200);
+    assert.deepEqual(
+      { name: profileUpdate.body.data.user.name, email: profileUpdate.body.data.user.email },
+      { name: 'Updated Profile', email: 'updated-profile@example.com' },
+    );
+
+    await user
+      .post('/api/auth/change-password')
+      .set('Origin', origin)
+      .set('X-CSRF-Token', csrf)
+      .send({
+        currentPassword: 'a long test passphrase',
+        newPassword: 'a newly chosen secure passphrase',
+      })
+      .expect(204);
+    await otherSession.get('/api/auth/me').expect(401);
+
+    const signedIn = request.agent(app);
+    const signInCsrf = await csrfToken(signedIn);
+    await protectedPost(signedIn, '/api/auth/login', signInCsrf, {
+      email: 'updated-profile@example.com',
+      password: 'a newly chosen secure passphrase',
+    }).expect(200);
+  });
+
+  it('consumes a single-use password reset token and revokes existing sessions', async () => {
+    const user = request.agent(app);
+    const csrf = await csrfToken(user);
+    const registration = await register(user, csrf, {
+      email: 'reset@example.com',
+    }).expect(201);
+    const rawToken = 'password-reset-token-for-integration-test-123456';
+    await PasswordResetToken.create({
+      userId: registration.body.data.user.id,
+      tokenHash: createHash('sha256').update(rawToken).digest('hex'),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    await protectedPost(user, '/api/auth/reset-password', csrf, {
+      token: rawToken,
+      password: 'a fresh secure password for recovery',
+    }).expect(204);
+    await user.get('/api/auth/me').expect(401);
+    await protectedPost(user, '/api/auth/reset-password', csrf, {
+      token: rawToken,
+      password: 'another fresh secure password',
+    }).expect(400);
+
+    const signedIn = request.agent(app);
+    const signInCsrf = await csrfToken(signedIn);
+    await protectedPost(signedIn, '/api/auth/login', signInCsrf, {
+      email: 'reset@example.com',
+      password: 'a fresh secure password for recovery',
+    }).expect(200);
   });
 });
 
@@ -390,6 +832,36 @@ describe('project and task API', () => {
       email: 'team-manager@example.com',
     }).expect(201);
     const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    const managerRegistration = await register(manager, managerCsrf, {
+      name: 'Project Restricted Manager',
+      email: 'project-restricted-manager@example.com',
+    }).expect(201);
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      {
+        email: 'project-restricted-manager@example.com',
+        role: 'manager',
+        managerId: ownerId,
+      },
+    ).expect(201);
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      managerCsrf,
+      { name: 'Manager project should be denied' },
+    ).expect(403);
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      managerCsrf,
+      { title: 'Manager task should be denied' },
+    ).expect(403);
 
     const employee = request.agent(app);
     const employeeCsrf = await csrfToken(employee);
@@ -402,7 +874,11 @@ describe('project and task API', () => {
       owner,
       `/api/v1/workspaces/${workspaceId}/members`,
       ownerCsrf,
-      { email: 'team-employee@example.com', role: 'employee' },
+      {
+        email: 'team-employee@example.com',
+        role: 'employee',
+        managerId: managerRegistration.body.data.user.id,
+      },
     ).expect(201);
 
     const project = await protectedPost(
@@ -430,6 +906,67 @@ describe('project and task API', () => {
       .expect(404);
     assert.equal(hiddenProject.body.error.code, 'PROJECT_NOT_FOUND');
 
+    await owner
+      .patch(`/api/v1/workspaces/${workspaceId}/projects/${projectId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', ownerCsrf)
+      .set('If-Match', project.headers.etag)
+      .send({
+        memberIds: [
+          ownerRegistration.body.data.user.id,
+          managerRegistration.body.data.user.id,
+          employeeId,
+        ],
+      })
+      .expect(200);
+    const task = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      { projectId, title: 'Assign within project', assigneeId: ownerRegistration.body.data.user.id },
+    ).expect(201);
+    await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', task.headers.etag)
+      .send({ title: 'Manager cannot edit task details' })
+      .expect(403);
+    await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}/status`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', task.headers.etag)
+      .send({ status: 'in_progress' })
+      .expect(403);
+    const assigned = await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', task.headers.etag)
+      .send({ assigneeId: employeeId })
+      .expect(200);
+    assert.equal(assigned.body.data.assigneeId, employeeId);
+
+    await User.findByIdAndUpdate(employeeId, { disabledAt: new Date() });
+    const disabledAssignee = await owner
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', ownerCsrf)
+      .set('If-Match', assigned.headers.etag)
+      .send({ assigneeId: employeeId })
+      .expect(400);
+    assert.equal(disabledAssignee.body.error.code, 'ASSIGNEE_INACTIVE');
+
+    const updatedTaskWithInactiveOwner = await owner
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}/status`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', ownerCsrf)
+      .set('If-Match', assigned.headers.etag)
+      .send({ status: 'in_progress' })
+      .expect(200);
+    assert.equal(updatedTaskWithInactiveOwner.body.data.assigneeId, employeeId);
+
     const otherUser = request.agent(app);
     const otherCsrf = await csrfToken(otherUser);
     const otherRegistration = await register(otherUser, otherCsrf, {
@@ -451,6 +988,148 @@ describe('project and task API', () => {
       .expect(404);
     assert.equal(crossWorkspace.body.error.code, 'WORKSPACE_NOT_FOUND');
   });
+});
+
+describe('resource request workflow', () => {
+  it('runs a scoped resource request through manager review, IT approval, and separate fulfilment', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const adminRegistration = await register(admin, adminCsrf, {
+      name: 'Resource Super Admin',
+      email: 'resource-admin@example.com',
+    }).expect(201);
+    const workspaceId = adminRegistration.body.data.workspace.id;
+    const adminId = adminRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    const managerRegistration = await register(manager, managerCsrf, {
+      name: 'Resource Manager',
+      email: 'resource-manager@example.com',
+    }).expect(201);
+    const managerId = managerRegistration.body.data.user.id;
+    await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      { email: 'resource-manager@example.com', role: 'manager', managerId: adminId },
+    ).expect(201);
+
+    const itAdmin = request.agent(app);
+    const itCsrf = await csrfToken(itAdmin);
+    await register(itAdmin, itCsrf, {
+      name: 'Resource IT Admin',
+      email: 'resource-it@example.com',
+    }).expect(201);
+    await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      { email: 'resource-it@example.com', role: 'it_admin', managerId: adminId },
+    ).expect(201);
+
+    const employee = request.agent(app);
+    const employeeCsrf = await csrfToken(employee);
+    await register(employee, employeeCsrf, {
+      name: 'Resource Requester',
+      email: 'resource-employee@example.com',
+    }).expect(201);
+    await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      { email: 'resource-employee@example.com', role: 'employee', managerId },
+    ).expect(201);
+
+    const basePath = `/api/v1/workspaces/${workspaceId}/resource-requests`;
+    await protectedPost(employee, basePath, employeeCsrf, {
+      category: 'access',
+      description: 'password=do-not-save',
+      quantity: 1,
+      businessJustification: 'Required to complete assigned work',
+    }).expect(400);
+
+    const created = await protectedPost(employee, basePath, employeeCsrf, {
+      category: 'software',
+      description: 'Code editor licence',
+      quantity: 1,
+      businessJustification: 'Required for the assigned project work',
+      neededBy: '2030-03-01',
+    }).expect(201);
+    const requestId = created.body.data._id;
+    assert.equal(created.headers.etag, `"resource-${requestId}-v0"`);
+    assert.equal(created.headers.location, `${basePath}/${requestId}`);
+
+    const edited = await employee
+      .patch(`${basePath}/${requestId}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .set('If-Match', created.headers.etag)
+      .send({ description: 'Code editor licence for the release team' })
+      .expect(200);
+    const submitted = await employee
+      .post(`${basePath}/${requestId}/submissions`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .set('If-Match', edited.headers.etag)
+      .expect(200);
+    assert.equal(submitted.body.data.status, 'manager_review');
+
+    const managerQueue = await manager.get(basePath).expect(200);
+    assert.equal(managerQueue.body.data.some((item) => item._id === requestId), true);
+    const itQueueBeforeReview = await itAdmin.get(basePath).expect(200);
+    assert.equal(itQueueBeforeReview.body.data.some((item) => item._id === requestId), false);
+
+    const managerDecision = await manager
+      .post(`${basePath}/${requestId}/decisions`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', submitted.headers.etag)
+      .send({ decision: 'approve' })
+      .expect(200);
+    assert.equal(managerDecision.body.data.status, 'it_review');
+
+    const itQueue = await itAdmin.get(basePath).expect(200);
+    assert.equal(itQueue.body.data.some((item) => item._id === requestId), true);
+    const wrongStage = await manager
+      .post(`${basePath}/${requestId}/decisions`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', managerDecision.headers.etag)
+      .send({ decision: 'approve' })
+      .expect(403);
+    assert.equal(wrongStage.body.error.code, 'RESOURCE_STAGE_FORBIDDEN');
+
+    const itDecision = await itAdmin
+      .post(`${basePath}/${requestId}/decisions`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', itCsrf)
+      .set('If-Match', managerDecision.headers.etag)
+      .send({ decision: 'approve' })
+      .expect(200);
+    assert.equal(itDecision.body.data.status, 'approved');
+    assert.notEqual(itDecision.body.data.status, 'fulfilled');
+
+    const fulfilled = await itAdmin
+      .post(`${basePath}/${requestId}/fulfillments`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', itCsrf)
+      .set('If-Match', itDecision.headers.etag)
+      .send({ details: 'Licence provisioned' })
+      .expect(200);
+    assert.equal(fulfilled.body.data.status, 'fulfilled');
+
+    const history = await employee.get(`${basePath}/${requestId}/events`).expect(200);
+    assert.deepEqual(history.body.data.map((event) => event.action), [
+      'created',
+      'updated',
+      'submitted',
+      'approved',
+      'approved',
+      'fulfilled',
+    ]);
+  });
+
 });
 
 describe('employee leave workflow', () => {
@@ -539,6 +1218,21 @@ describe('employee leave workflow', () => {
     assert.equal(approved.body.data.status, 'approved');
     assert.equal(approved.body.data.decidedById, managerId);
 
+    const coverageTask = await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      managerCsrf,
+      { title: 'Reassign around leave', assigneeId: managerId, dueDate: '2030-01-05' },
+    ).expect(201);
+    const unavailableAssignee = await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${coverageTask.body.data._id}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', coverageTask.headers.etag)
+      .send({ assigneeId: employeeId })
+      .expect(409);
+    assert.equal(unavailableAssignee.body.error.code, 'ASSIGNEE_ON_LEAVE');
+
     const overlappingDraft = await protectedPost(
       employee,
       `/api/v1/workspaces/${workspaceId}/leave-requests`,
@@ -597,6 +1291,83 @@ describe('employee leave workflow', () => {
     ]);
   });
 
+  it('allows a Super Admin to review and decide another employee pending leave as an audited override', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const adminRegistration = await register(admin, adminCsrf, {
+      name: 'Workspace Super Admin',
+      email: 'leave-override-admin@example.com',
+    }).expect(201);
+    const workspaceId = adminRegistration.body.data.workspace.id;
+    const adminId = adminRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    const managerRegistration = await register(manager, managerCsrf, {
+      name: 'Assigned Leave Manager',
+      email: 'leave-override-manager@example.com',
+    }).expect(201);
+    const managerId = managerRegistration.body.data.user.id;
+    await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      { email: 'leave-override-manager@example.com', role: 'manager', managerId: adminId },
+    ).expect(201);
+
+    const employee = request.agent(app);
+    const employeeCsrf = await csrfToken(employee);
+    await register(employee, employeeCsrf, {
+      name: 'Leave Requester',
+      email: 'leave-override-employee@example.com',
+    }).expect(201);
+    await protectedPost(
+      admin,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      adminCsrf,
+      { email: 'leave-override-employee@example.com', role: 'employee', managerId },
+    ).expect(201);
+
+    const draft = await protectedPost(
+      employee,
+      `/api/v1/workspaces/${workspaceId}/leave-requests`,
+      employeeCsrf,
+      {
+        leaveType: 'annual',
+        startDate: '2030-02-10',
+        endDate: '2030-02-12',
+        reason: 'Private leave reason',
+      },
+    ).expect(201);
+    const pending = await employee
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${draft.body.data._id}/submit`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .set('If-Match', draft.headers.etag)
+      .expect(200);
+    assert.equal(pending.body.data.approverId, managerId);
+
+    const adminQueue = await admin.get(`/api/v1/workspaces/${workspaceId}/leave-requests`).expect(200);
+    const queuedRequest = adminQueue.body.data.find((item) => item._id === draft.body.data._id);
+    assert.equal(queuedRequest.approverId, managerId);
+    assert.equal(queuedRequest.reason, 'Private leave reason');
+
+    const approved = await admin
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${draft.body.data._id}/approve`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', adminCsrf)
+      .set('If-Match', pending.headers.etag)
+      .send({ reason: 'Coverage confirmed' })
+      .expect(200);
+    assert.equal(approved.body.data.status, 'approved');
+    assert.equal(approved.body.data.decidedById, adminId);
+    assert.ok(await AuditEvent.exists({
+      actorId: adminId,
+      workspaceId,
+      action: 'leave.approved_override',
+    }));
+  });
+
   it('does not expose a leave request to unrelated workspace members', async () => {
     const manager = request.agent(app);
     const managerCsrf = await csrfToken(manager);
@@ -649,5 +1420,254 @@ describe('employee leave workflow', () => {
       .expect(404);
     assert.equal(hidden.body.error.code, 'LEAVE_REQUEST_NOT_FOUND');
     assert.equal(JSON.stringify(hidden.body).includes('Sensitive medical information'), false);
+  });
+
+  it('limits manager task reassignment to direct reports who belong to the project', async () => {
+    const owner = request.agent(app);
+    const ownerCsrf = await csrfToken(owner);
+    const ownerRegistration = await register(owner, ownerCsrf, {
+      name: 'Hierarchy Owner',
+      email: 'hierarchy-owner@example.com',
+    }).expect(201);
+    const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    await register(manager, managerCsrf, {
+      name: 'Team Lead',
+      email: 'hierarchy-manager@example.com',
+    }).expect(201);
+    const managerMember = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'hierarchy-manager@example.com', role: 'manager', managerId: ownerId },
+    ).expect(201);
+    const managerId = managerMember.body.data.membership.userId;
+
+    const report = request.agent(app);
+    const reportCsrf = await csrfToken(report);
+    const reportRegistration = await register(report, reportCsrf, {
+      name: 'Direct Report',
+      email: 'hierarchy-report@example.com',
+    }).expect(201);
+    const reportId = reportRegistration.body.data.user.id;
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      managerCsrf,
+      { email: 'hierarchy-report@example.com', role: 'employee' },
+    ).expect(201);
+
+    const unrelated = request.agent(app);
+    const unrelatedCsrf = await csrfToken(unrelated);
+    const unrelatedRegistration = await register(unrelated, unrelatedCsrf, {
+      name: 'Other Employee',
+      email: 'hierarchy-unrelated@example.com',
+    }).expect(201);
+    const unrelatedId = unrelatedRegistration.body.data.user.id;
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'hierarchy-unrelated@example.com', role: 'employee', managerId: ownerId },
+    ).expect(201);
+
+    const projectResponse = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      ownerCsrf,
+      { name: 'Hierarchy project', memberIds: [ownerId, managerId, reportId, unrelatedId] },
+    ).expect(201);
+    const taskResponse = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      { projectId: projectResponse.body.data._id, title: 'Reassign within team' },
+    ).expect(201);
+    const taskId = taskResponse.body.data._id;
+
+    const assignedToReport = await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', taskResponse.headers.etag)
+      .send({ assigneeId: reportId })
+      .expect(200);
+    assert.equal(assignedToReport.body.data.assigneeId, reportId);
+
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/members/${reportId}/feedback`,
+      managerCsrf,
+      {
+        category: 'recognition',
+        rating: 4,
+        evidence: 'Completed the assigned task and documented the verification steps.',
+        expectation: 'Continue to document verification for assigned work.',
+        impact: 'The next reviewer could check the result efficiently.',
+        nextAction: 'Use the same verification notes on the next task.',
+        taskId,
+      },
+    ).expect(201);
+    const takenBack = await owner
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', ownerCsrf)
+      .set('If-Match', assignedToReport.headers.etag)
+      .send({ assigneeId: null })
+      .expect(200);
+    assert.equal(takenBack.body.data.assigneeId, null);
+    const reportFeedback = await report
+      .get(`/api/v1/workspaces/${workspaceId}/members/${reportId}/feedback`)
+      .expect(200);
+    assert.equal(reportFeedback.body.summary.averageRating, 4);
+
+    const rejectedAssignment = await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', takenBack.headers.etag)
+      .send({ assigneeId: unrelatedId })
+      .expect(403);
+    assert.equal(rejectedAssignment.body.error.code, 'FORBIDDEN');
+  });
+
+  it('adds role-scoped feedback, employee responses, and an audited average rating', async () => {
+    const owner = request.agent(app);
+    const ownerCsrf = await csrfToken(owner);
+    const ownerRegistration = await register(owner, ownerCsrf, {
+      name: 'Feedback Owner',
+      email: 'feedback-owner@example.com',
+    }).expect(201);
+    const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    await register(manager, managerCsrf, {
+      name: 'Feedback Manager',
+      email: 'feedback-manager@example.com',
+    }).expect(201);
+    const managerMember = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'feedback-manager@example.com', role: 'manager', managerId: ownerId },
+    ).expect(201);
+    const managerId = managerMember.body.data.membership.userId;
+
+    const employee = request.agent(app);
+    const employeeCsrf = await csrfToken(employee);
+    const employeeRegistration = await register(employee, employeeCsrf, {
+      name: 'Feedback Employee',
+      email: 'feedback-employee@example.com',
+    }).expect(201);
+    const employeeId = employeeRegistration.body.data.user.id;
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      managerCsrf,
+      { email: 'feedback-employee@example.com', role: 'employee' },
+    ).expect(201);
+    const unrelated = request.agent(app);
+    const unrelatedCsrf = await csrfToken(unrelated);
+    await register(unrelated, unrelatedCsrf, {
+      name: 'Unrelated Feedback Reader',
+      email: 'feedback-unrelated@example.com',
+    }).expect(201);
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'feedback-unrelated@example.com', role: 'employee' },
+    ).expect(201);
+
+    const feedbackPath = `/api/v1/workspaces/${workspaceId}/members/${employeeId}/feedback`;
+    const managerFeedback = await protectedPost(manager, feedbackPath, managerCsrf, {
+      category: 'recognition',
+      rating: 4,
+      evidence: 'Delivered the planned integration ahead of the review.',
+      expectation: 'Keep documenting test coverage with the work.',
+      impact: 'The team could verify the changes earlier.',
+      nextAction: 'Share the integration checklist with the team.',
+    }).expect(201);
+    const feedbackId = managerFeedback.body.data._id;
+
+    const unauthorizedWrite = await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/members/${ownerId}/feedback`,
+      managerCsrf,
+      {
+        category: 'coaching',
+        rating: 2,
+        evidence: 'This example is long enough to pass validation.',
+        expectation: 'Use the standard review checklist.',
+        impact: 'The missing check delayed verification.',
+        nextAction: 'Review the checklist before the next release.',
+      },
+    ).expect(403);
+    assert.equal(unauthorizedWrite.body.error.code, 'FORBIDDEN');
+    const unauthorizedRead = await unrelated.get(feedbackPath).expect(403);
+    assert.equal(unauthorizedRead.body.error.code, 'FORBIDDEN');
+
+    await protectedPost(
+      owner,
+      feedbackPath,
+      ownerCsrf,
+      {
+        category: 'coaching',
+        rating: 2,
+        evidence: 'A required status update was not provided before the deadline.',
+        expectation: 'Post a status update before the daily handoff.',
+        impact: 'The team could not plan the dependent work.',
+        nextAction: 'Agree on a daily update time with the manager.',
+      },
+    ).expect(400);
+
+    await protectedPost(
+      owner,
+      feedbackPath,
+      ownerCsrf,
+      {
+        category: 'coaching',
+        rating: 2,
+        evidence: 'A required status update was not provided before the deadline.',
+        expectation: 'Post a status update before the daily handoff.',
+        impact: 'The team could not plan the dependent work.',
+        nextAction: 'Agree on a daily update time with the manager.',
+        reason: 'Workspace oversight requires a documented coaching reason.',
+      },
+    ).expect(201);
+
+    const employeeFeedback = await employee.get(feedbackPath).expect(200);
+    assert.equal(employeeFeedback.body.summary.count, 2);
+    assert.equal(employeeFeedback.body.summary.averageRating, 3);
+    await protectedPost(
+      employee,
+      `/api/v1/workspaces/${workspaceId}/feedback/${feedbackId}/responses`,
+      employeeCsrf,
+      { message: 'I acknowledge this and will share the checklist.' },
+    ).expect(200);
+
+    const managerRead = await manager.get(feedbackPath).expect(200);
+    assert.equal(managerRead.body.data.length, 2);
+    assert.equal(
+      managerRead.body.data.find((entry) => entry._id === feedbackId).responses.length,
+      1,
+    );
+    await owner.get(feedbackPath).expect(200);
+    const auditCount = await AuditEvent.countDocuments({
+      workspaceId,
+      action: 'performance.feedback_read',
+    });
+    assert.equal(auditCount, 1);
+    const privilegedReadAudit = await AuditEvent.findOne({
+      workspaceId,
+      action: 'performance.feedback_read',
+    }).lean();
+    assert.equal(privilegedReadAudit.targetId.toString(), employeeId);
+    assert.ok(await AuditEvent.exists({ actorId: managerId, action: 'performance.feedback_created' }));
   });
 });

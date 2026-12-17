@@ -49,10 +49,11 @@ async function findApprover({ workspaceId, employeeId, membership, session }) {
   return activeCandidates[0];
 }
 
-function assertCanView(request, userId) {
+function assertCanView(request, userId, role) {
   if (
     String(request.employeeId) !== String(userId) &&
-    String(request.approverId) !== String(userId)
+    String(request.approverId) !== String(userId) &&
+    !(role === 'super_admin' && request.status === 'pending')
   ) {
     throw new ApiError(404, 'LEAVE_REQUEST_NOT_FOUND', 'Leave request was not found');
   }
@@ -104,10 +105,14 @@ export async function createLeaveRequest({ workspaceId, employeeId, body }) {
   });
 }
 
-export async function listLeaveRequests({ workspaceId, userId, filters }) {
+export async function listLeaveRequests({ workspaceId, userId, role, filters }) {
   const query = {
     workspaceId,
-    $or: [{ employeeId: userId }, { approverId: userId }],
+    $or: [
+      { employeeId: userId },
+      { approverId: userId },
+      ...(role === 'super_admin' ? [{ status: 'pending' }] : []),
+    ],
   };
   if (filters.status) query.status = filters.status;
   const [requests, total] = await Promise.all([
@@ -131,7 +136,7 @@ export async function listLeaveRequests({ workspaceId, userId, filters }) {
   return { data, total };
 }
 
-export async function getLeaveRequest({ workspaceId, requestId, userId }) {
+export async function getLeaveRequest({ workspaceId, requestId, userId, role }) {
   if (!mongoose.isValidObjectId(requestId)) {
     throw new ApiError(404, 'LEAVE_REQUEST_NOT_FOUND', 'Leave request was not found');
   }
@@ -141,7 +146,7 @@ export async function getLeaveRequest({ workspaceId, requestId, userId }) {
   if (!request) {
     throw new ApiError(404, 'LEAVE_REQUEST_NOT_FOUND', 'Leave request was not found');
   }
-  assertCanView(request, userId);
+  assertCanView(request, userId, role);
   return request;
 }
 
@@ -216,6 +221,7 @@ export async function decideLeaveRequest({
   workspaceId,
   requestId,
   userId,
+  role,
   ifMatch,
   decision,
   reason,
@@ -229,7 +235,9 @@ export async function decideLeaveRequest({
     if (String(request.employeeId) === String(userId)) {
       throw new ApiError(403, 'SELF_APPROVAL_FORBIDDEN', 'You cannot approve or reject your own leave');
     }
-    if (String(request.approverId) !== String(userId)) {
+    const isSuperAdminOverride = role === 'super_admin'
+      && String(request.approverId) !== String(userId);
+    if (String(request.approverId) !== String(userId) && role !== 'super_admin') {
       throw new ApiError(403, 'NOT_ASSIGNED_APPROVER', 'This leave request is assigned to another approver');
     }
     const approverMembership = await Membership.findOne({
@@ -271,7 +279,11 @@ export async function decideLeaveRequest({
       { session },
     );
     await AuditEvent.create(
-      [{ actorId: userId, workspaceId, action: `leave.${status}` }],
+      [{
+        actorId: userId,
+        workspaceId,
+        action: isSuperAdminOverride ? `leave.${status}_override` : `leave.${status}`,
+      }],
       { session },
     );
     return updated;
@@ -313,8 +325,8 @@ export async function cancelLeaveRequest({ workspaceId, requestId, userId, ifMat
   });
 }
 
-export async function getLeaveImpact({ workspaceId, requestId, userId }) {
-  const request = await getLeaveRequest({ workspaceId, requestId, userId });
+export async function getLeaveImpact({ workspaceId, requestId, userId, role }) {
+  const request = await getLeaveRequest({ workspaceId, requestId, userId, role });
   const tasks = await Task.find({
     workspaceId,
     assigneeId: request.employeeId,
@@ -338,8 +350,8 @@ export async function getLeaveImpact({ workspaceId, requestId, userId }) {
   };
 }
 
-export async function getLeaveEvents({ workspaceId, requestId, userId }) {
-  await getLeaveRequest({ workspaceId, requestId, userId });
+export async function getLeaveEvents({ workspaceId, requestId, userId, role }) {
+  await getLeaveRequest({ workspaceId, requestId, userId, role });
   const events = await LeaveEvent.find({ workspaceId, leaveRequestId: requestId })
     .sort({ createdAt: 1, _id: 1 })
     .limit(100)

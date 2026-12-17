@@ -4,7 +4,7 @@
 
 TaskFlow is evolving from a project/task tracker into a workspace-scoped corporate operations platform. Its core design problem is continuity: work, approvals, and resources must remain owned and actionable when employees are absent, overloaded, transferred, or inactive.
 
-The current implementation is a modular-monolith foundation: React, Express, Mongoose, MongoDB replica-set transactions, cookie-based authentication, workspace memberships, projects, tasks, version checks, task activity, a role-scoped dashboard, and a first leave-request/manager-review API slice. The broader corporate workflows in this document are target architecture, not claims about features already delivered.
+The current implementation is a modular-monolith foundation: React, Express, Mongoose, MongoDB replica-set transactions, cookie-based authentication, workspace memberships and reporting lines, super-admin member search/role management and single-use password-setup invitations, projects, tasks, version checks, task activity, role-validated task assignment, a role-scoped dashboard, and a private leave-request/manager-review workflow with task-impact recommendations. The broader corporate workflows in this document are target architecture, not claims about features already delivered.
 
 ## Architecture decision
 
@@ -25,7 +25,7 @@ Redis is optional and may cache derived dashboard/read-model data only. It must 
 
 ## Communication and API gateway decision
 
-Use versioned REST over HTTPS from the browser to the Express application. Express is the application API front door and owns authentication, CSRF, workspace membership, resource authorization, validation, domain routing, and response mapping. The existing development proxy and a production reverse proxy/ingress may forward traffic, terminate TLS, apply coarse network controls, and add request IDs; they are not domain API gateways.
+Use versioned REST over HTTPS for current browser-to-Express resource operations and workflow commands. Select communication patterns by interaction rather than requiring REST for every future capability. Express owns authentication, CSRF, workspace membership, resource authorization, validation, domain routing, and response mapping. The existing development proxy and a production reverse proxy/ingress may forward traffic, terminate TLS, apply coarse network controls, and add request IDs; they are not domain API gateways.
 
 Do **not** add a separately deployed API gateway for the current single-client, single-API modular monolith. It would duplicate routing, authentication, rate limiting, logging, and deployment configuration without a demonstrated scaling or ownership need. A gateway becomes worth evaluating if TaskFlow later has multiple independently deployed APIs, external partner APIs, several client-specific aggregation needs, or centralized edge policy that cannot be handled by the hosting ingress.
 
@@ -38,7 +38,7 @@ If an edge gateway is introduced later:
 - Keep `/api/v1` as the contract version. A temporary `/api` compatibility mount is migration support, not a reason to create a gateway; define a removal date once all clients use v1.
 - Keep REST as the source of truth. Use an outbox/worker for asynchronous notifications and exports rather than making synchronous calls through the gateway.
 
-For browser clients, prefer same-origin cookie authentication through the reverse proxy. If separate origins are necessary, use exact CORS origins, credentials, secure cookies, and CSRF protections. WebSockets or SSE may be added for live notification delivery only after workspace authorization, reconnect behavior, and event ordering are designed; they do not replace REST reads/writes.
+For browser clients, prefer same-origin cookie authentication through the reverse proxy. If separate origins are necessary, use exact CORS origins, credentials, secure cookies, and CSRF protections. If live server-to-browser notifications become a requirement, prefer authenticated, workspace-authorized SSE; reserve WebSockets for a demonstrated two-way interaction such as presence or collaboration. Event streams notify clients of changes but do not replace REST reads/writes. Design reconnect behavior and event ordering before enabling live delivery.
 
 ## Logical modules and ownership
 
@@ -63,11 +63,12 @@ Each module should follow the repository's existing `routes -> controllers -> se
 2. Resolve the requested workspace and verify an active membership before any workspace-scoped query.
 3. Apply role and resource-level policy in the service. A workspace role alone does not grant access to every project, leave reason, approval, or financial record.
 4. Derive actor, approver, workspace, timestamps, audit events, and assignment history on the server. Never accept these as trusted client fields.
-5. Conceal inaccessible resources consistently with `404`; return `403` only when the resource is in scope and existence is safe to disclose.
-6. Prevent self-approval by default. Delegation cannot create authority the original approver did not have, and sensitive approvals may require a higher-level approver.
-7. Check that replacement employees are active workspace members and authorized project members; reject assigning work to inactive users.
-8. Restrict leave reasons and attachments to the employee and authorized approvers/HR. Team availability views expose only availability and approved time ranges, not medical or emergency details.
-9. Keep finance, procurement, IT, manager, and employee permissions separate. Privileged role assignment is controlled by an authorized workspace administrator.
+5. Keep organizational job titles separate from workspace RBAC roles; a displayed title never grants permissions.
+6. Conceal inaccessible resources consistently with `404`; return `403` only when the resource is in scope and existence is safe to disclose.
+7. Prevent self-approval by default. Workspace Super Admins may override the assigned approver for pending leave, with the override actor recorded; they still cannot decide their own request. Delegation cannot create authority the original approver did not have, and sensitive approvals may require a higher-level approver.
+8. Check that replacement employees are active workspace members and authorized project members; reject assigning work to inactive users.
+9. Restrict leave reasons and attachments to the employee and authorized approvers/HR. Team availability views expose only availability and approved time ranges, not medical or emergency details.
+10. Keep finance, procurement, IT, manager, and employee permissions separate. Privileged role assignment is controlled by an authorized workspace administrator.
 
 Roles should be represented as workspace memberships and permissions, not hard-coded assumptions that one account has one global role. Suggested roles are `owner`, `manager`, `employee`, `it_admin`, `procurement`, and `finance`; platform administration remains separate. Policies should be explicit about which action, resource, and workspace are being checked.
 
@@ -140,6 +141,12 @@ projectedPercent = (assignedHours + proposed task estimate) / availableHours * 1
 Guard zero/negative available hours and explain incomplete estimates. Store task `estimateHours` and optional `remainingEstimateHours`; treat estimates as planning inputs, not time tracking facts. Workload snapshots may later accelerate dashboards, but the operational source remains assignments, schedules, holidays, and leave.
 
 Replacement ranking is advisory, never an automatic authorization decision. Rank eligible employees by skill match, project/team access, schedule availability, workload, and deadline overlap. Display the factors and data freshness to the manager. Avoid opaque scores that imply certainty when skills or estimates are missing.
+
+Until estimates, schedules, and verified skills exist, use only the documented workload-count heuristic in [PERFORMANCE_AND_REASSIGNMENT_PLAN.md](./PERFORMANCE_AND_REASSIGNMENT_PLAN.md), clearly label it as an estimate, and show its component counts. Keep this reassignment-fit estimate separate from employee feedback and performance indicators; it must not be used as an employee score.
+
+### Performance indicators and coaching feedback
+
+Use contextual task indicators and evidence-based manager feedback. Managers may rate each feedback entry from 1–5 for direct reports; the UI shows the average, count, and period, without ranking employees or generating automated scores. Employees can read and respond to their own feedback; super admins/owners can review workspace-wide records, with privileged access audited. Keep feedback append-only and work-related, and never expose leave reasons or use protected characteristics in metrics. See [PERFORMANCE_AND_REASSIGNMENT_PLAN.md](./PERFORMANCE_AND_REASSIGNMENT_PLAN.md) for the data model, routes, access matrix, and acceptance tests.
 
 ## Task assignment and handover
 

@@ -1,12 +1,14 @@
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { env } from './config/env.js';
+import { initializeEmailAvailabilityFilter } from './services/emailAvailabilityService.js';
 
 if (!env.MONGODB_URI) {
   throw new Error('MONGODB_URI is required to start the API server');
 }
 
 await mongoose.connect(env.MONGODB_URI);
+await initializeEmailAvailabilityFilter();
 const server = createApp().listen(env.PORT, () => {
   console.log(`TaskFlow API listening on port ${env.PORT}`);
 });

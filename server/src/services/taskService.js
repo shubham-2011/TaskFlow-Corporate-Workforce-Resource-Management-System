@@ -1,13 +1,16 @@
 import mongoose from 'mongoose';
 import { ApiError } from '../lib/ApiError.js';
 import { withTransaction } from '../lib/withTransaction.js';
-import { Membership } from '../models/Membership.js';
+import { Membership, WORKSPACE_ROLES } from '../models/Membership.js';
+import { LeaveRequest } from '../models/LeaveRequest.js';
 import { Project } from '../models/Project.js';
 import { Task } from '../models/Task.js';
 import { TaskActivity } from '../models/TaskActivity.js';
+import { User } from '../models/User.js';
 import { parseIfMatch } from '../lib/versionHeader.js';
 
-const canManageTasks = (role) => ['super_admin', 'owner', 'manager'].includes(role);
+const canManageTasks = (role) => ['super_admin', 'owner'].includes(role);
+const canAssignTasks = (role) => ['super_admin', 'owner', 'manager'].includes(role);
 
 async function getAccessibleTask({ workspaceId, taskId, userId, role }) {
   if (!mongoose.isValidObjectId(taskId)) {
@@ -45,14 +48,35 @@ async function getProjectForTask({ workspaceId, projectId, userId, role, session
   return project;
 }
 
-async function validateAssignee({ workspaceId, assigneeId, project, session }) {
+async function validateAssignee({ workspaceId, assigneeId, project, dueDate, session }) {
   if (!assigneeId) return;
-  const membership = await Membership.exists({ workspaceId, userId: assigneeId }).session(session);
+  const membership = await Membership.findOne({ workspaceId, userId: assigneeId })
+    .select('role')
+    .session(session)
+    .lean();
   if (!membership) {
     throw new ApiError(400, 'ASSIGNEE_NOT_IN_WORKSPACE', 'Assignee must belong to this workspace');
   }
+  if (!WORKSPACE_ROLES.includes(membership.role)) {
+    throw new ApiError(400, 'ASSIGNEE_ROLE_REQUIRED', 'Assignee must have an assigned workspace role');
+  }
+  const activeUser = await User.exists({ _id: assigneeId, disabledAt: null }).session(session);
+  if (!activeUser) {
+    throw new ApiError(400, 'ASSIGNEE_INACTIVE', 'Assignee must be an active user');
+  }
   if (project && !project.memberIds.some((id) => id.equals(assigneeId))) {
     throw new ApiError(400, 'ASSIGNEE_NOT_IN_PROJECT', 'Assignee must be a member of this project');
+  }
+  const availabilityDate = dueDate ?? new Date();
+  const hasApprovedLeave = await LeaveRequest.exists({
+    workspaceId,
+    employeeId: assigneeId,
+    status: 'approved',
+    startDate: { $lte: availabilityDate },
+    endDate: { $gte: availabilityDate },
+  }).session(session);
+  if (hasApprovedLeave) {
+    throw new ApiError(409, 'ASSIGNEE_ON_LEAVE', 'Assignee has approved leave on the task date');
   }
 }
 
@@ -103,6 +127,9 @@ export async function getTask({ workspaceId, taskId, userId, role }) {
 }
 
 export async function createTask({ workspaceId, userId, role, body }) {
+  if (role === 'manager') {
+    throw new ApiError(403, 'FORBIDDEN', 'Managers can manage the employee hierarchy but cannot create tasks');
+  }
   return withTransaction(async (session) => {
     const project = await getProjectForTask({
       workspaceId,
@@ -118,7 +145,13 @@ export async function createTask({ workspaceId, userId, role, body }) {
     ) {
       throw new ApiError(403, 'FORBIDDEN', 'Only a manager can assign tasks to another member');
     }
-    await validateAssignee({ workspaceId, assigneeId: body.assigneeId, project, session });
+    await validateAssignee({
+      workspaceId,
+      assigneeId: body.assigneeId,
+      project,
+      dueDate: body.dueDate,
+      session,
+    });
 
     const [task] = await Task.create(
       [
@@ -163,7 +196,24 @@ async function updateTask({ workspaceId, taskId, userId, role, version, updates,
     });
     const assigneeId =
       updates.assigneeId === undefined ? current.assigneeId : updates.assigneeId;
-    await validateAssignee({ workspaceId, assigneeId, project, session });
+    const dueDate = updates.dueDate === undefined ? current.dueDate : updates.dueDate;
+    if (role === 'manager' && action === 'task.assignee_changed' && assigneeId) {
+      const directReport = await Membership.exists({
+        workspaceId,
+        userId: assigneeId,
+        managerId: userId,
+        role: 'employee',
+      }).session(session);
+      if (!directReport) {
+        throw new ApiError(403, 'FORBIDDEN', 'Managers can only assign tasks to their direct employee reports');
+      }
+    }
+    const projectChanged =
+      updates.projectId !== undefined &&
+      String(updates.projectId ?? '') !== String(current.projectId ?? '');
+    if (updates.assigneeId !== undefined || projectChanged || updates.dueDate !== undefined) {
+      await validateAssignee({ workspaceId, assigneeId, project, dueDate, session });
+    }
 
     const updated = await Task.findOneAndUpdate(
       { _id: taskId, workspaceId, version },
@@ -190,6 +240,9 @@ async function updateTask({ workspaceId, taskId, userId, role, version, updates,
 }
 
 export async function updateTaskFields({ workspaceId, taskId, userId, role, ifMatch, body }) {
+  if (role === 'manager') {
+    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot edit task details');
+  }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (!canManageTasks(role) && !current.createdBy.equals(userId)) {
     throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a manager can edit task details');
@@ -214,6 +267,9 @@ export async function updateTaskFields({ workspaceId, taskId, userId, role, ifMa
 }
 
 export async function updateTaskStatus({ workspaceId, taskId, userId, role, ifMatch, status }) {
+  if (role === 'manager') {
+    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot update task status');
+  }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (
     !canManageTasks(role) &&
@@ -234,8 +290,8 @@ export async function updateTaskStatus({ workspaceId, taskId, userId, role, ifMa
 }
 
 export async function updateTaskAssignee({ workspaceId, taskId, userId, role, ifMatch, assigneeId }) {
-  if (!canManageTasks(role)) {
-    throw new ApiError(403, 'FORBIDDEN', 'Only a manager can reassign tasks');
+  if (!canAssignTasks(role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'Only an authorized manager or workspace administrator can reassign tasks');
   }
   await getAccessibleTask({ workspaceId, taskId, userId, role });
   return updateTask({
@@ -250,6 +306,9 @@ export async function updateTaskAssignee({ workspaceId, taskId, userId, role, if
 }
 
 export async function archiveTask({ workspaceId, taskId, userId, role, ifMatch }) {
+  if (role === 'manager') {
+    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot archive tasks');
+  }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (!canManageTasks(role) && !current.createdBy.equals(userId)) {
     throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a manager can archive this task');

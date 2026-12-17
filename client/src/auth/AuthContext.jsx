@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { api, initializeCsrf, refreshSession } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -24,6 +24,17 @@ function responseMessage(error) {
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const interceptorId = api.interceptors.response.use(
+      (response) => response,
+      (error) => {
+        if (error.response?.status === 401) setUser(null);
+        return Promise.reject(error);
+      },
+    );
+    return () => api.interceptors.response.eject(interceptorId);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -70,13 +81,20 @@ export function AuthProvider({ children }) {
   }
 
   async function logout() {
-    await api.post('/auth/logout');
-    setUser(null);
+    try {
+      await api.post('/auth/logout');
+    } finally {
+      setUser(null);
+    }
   }
 
+  const updateUser = useCallback((updatedUser) => {
+    setUser(updatedUser);
+  }, []);
+
   const value = useMemo(
-    () => ({ user, loading, login, register, logout }),
-    [user, loading],
+    () => ({ user, loading, login, register, logout, updateUser }),
+    [user, loading, updateUser],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

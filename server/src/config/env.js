@@ -8,6 +8,15 @@ const schema = z.object({
   APP_ORIGIN: z.string().url(),
   JWT_SECRET: z.string().min(32),
   CSRF_SECRET: z.string().min(32),
+  SMTP_HOST: z.preprocess(
+    (value) => value === '' ? undefined : value,
+    z.string().trim().min(1).optional(),
+  ),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_SECURE: z.enum(['true', 'false']).default('false'),
+  SMTP_USER: z.preprocess((value) => value === '' ? undefined : value, z.string().optional()),
+  SMTP_PASS: z.preprocess((value) => value === '' ? undefined : value, z.string().optional()),
+  SMTP_FROM: z.preprocess((value) => value === '' ? undefined : value, z.string().email().optional()),
 });
 
 const result = schema.safeParse(process.env);

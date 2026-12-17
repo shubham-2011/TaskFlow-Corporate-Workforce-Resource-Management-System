@@ -7,11 +7,22 @@ export const api = axios.create({
 });
 
 let csrfToken = '';
+let csrfPromise;
 let refreshPromise;
 
-export async function initializeCsrf() {
-  const { data } = await api.get('/auth/csrf');
-  csrfToken = data.data.csrfToken;
+export function initializeCsrf(force = false) {
+  if (force) csrfToken = '';
+  if (!csrfPromise) {
+    const request = api.get('/auth/csrf')
+      .then(({ data }) => {
+        csrfToken = data.data.csrfToken;
+      });
+    const pending = request.finally(() => {
+      if (csrfPromise === pending) csrfPromise = undefined;
+    });
+    csrfPromise = pending;
+  }
+  return csrfPromise;
 }
 
 export function refreshSession() {
@@ -25,8 +36,29 @@ export function refreshSession() {
 
 api.interceptors.request.use((config) => {
   const method = (config.method ?? 'get').toLowerCase();
-  if (!['get', 'head', 'options'].includes(method) && csrfToken) {
+  if (!['get', 'head', 'options'].includes(method)) {
+    if (!csrfToken) {
+      return initializeCsrf().then(() => {
+        config.headers.set('X-CSRF-Token', csrfToken);
+        return config;
+      });
+    }
     config.headers.set('X-CSRF-Token', csrfToken);
   }
   return config;
 });
+
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const config = error.config;
+    const code = error.response?.data?.error?.code;
+    if (error.response?.status === 403 && code === 'CSRF_INVALID' && config && !config._csrfRetry) {
+      config._csrfRetry = true;
+      await initializeCsrf(true);
+      config.headers.set('X-CSRF-Token', csrfToken);
+      return api.request(config);
+    }
+    return Promise.reject(error);
+  },
+);

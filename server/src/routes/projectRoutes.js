@@ -21,7 +21,7 @@ const router = Router({ mergeParams: true });
 router.get('/', requireWorkspaceRole(), validateQuery(listProjectsQuerySchema), listProjectsController);
 router.post(
   '/',
-  requireWorkspaceRole('super_admin', 'owner', 'manager'),
+  requireWorkspaceRole('super_admin'),
   validateBody(createProjectSchema),
   createProjectController,
 );
@@ -34,10 +34,10 @@ router.get(
 router.get('/:projectId', requireWorkspaceRole(), getProjectController);
 router.patch(
   '/:projectId',
-  requireWorkspaceRole('super_admin', 'owner', 'manager'),
+  requireWorkspaceRole('super_admin', 'owner'),
   validateBody(updateProjectSchema),
   updateProjectController,
 );
-router.delete('/:projectId', requireWorkspaceRole('super_admin', 'owner', 'manager'), archiveProjectController);
+router.delete('/:projectId', requireWorkspaceRole('super_admin', 'owner'), archiveProjectController);
 
 export default router;

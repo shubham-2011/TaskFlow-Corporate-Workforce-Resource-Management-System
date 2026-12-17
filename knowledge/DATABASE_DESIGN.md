@@ -5,6 +5,7 @@
 - Use references for independently queried or unbounded entities (users, projects, tasks, activities).
 - Duplicate `workspaceId` on project/task/activity records to make tenant scoping explicit and indexable.
 - Enforce authorization in application queries; an ObjectId is not authorization.
+- Enforce email and membership uniqueness with MongoDB unique indexes. The registration availability check uses a server-side encoded Bloom filter to skip database reads for definite negatives; possible matches are confirmed exactly, and the unique index remains authoritative.
 - Keep activity append-only from the application API.
 - Avoid premature collections/features in the MVP; comments, notifications, and idempotency can be deferred.
 - Use one database with logical collection/module boundaries; do not shard or create a database per module for the assessment.
@@ -17,6 +18,7 @@ See [DATA_PARTITIONING_ANALYSIS.md](./DATA_PARTITIONING_ANALYSIS.md) for the mod
 ```mermaid
 erDiagram
     USER ||--o{ MEMBERSHIP : joins
+    WORKSPACE ||--o{ MEMBER_INVITATION : invites
     WORKSPACE ||--o{ MEMBERSHIP : contains
     WORKSPACE ||--o{ PROJECT : owns
     PROJECT ||--o{ TASK : contains
@@ -43,6 +45,10 @@ erDiagram
 
 Indexes: unique `{ email: 1 }`.
 
+### password reset tokens
+
+`passwordResetTokens` stores `userId`, a unique SHA-256 `tokenHash`, and `expiresAt`. Enforce one active token per user and a TTL index on `expiresAt`; application code must also check expiry because TTL cleanup is asynchronous. Store only the token hash and remove the record when consumed.
+
 Example:
 
 ```json
@@ -62,7 +68,7 @@ Use a `workspaces` collection plus a `memberships` collection. Separate membersh
 
 `workspaces`: `_id`, `name` (required, bounded), `ownerId` (User ref), timestamps. Index `{ ownerId: 1, createdAt: -1 }`.
 
-`memberships`: `_id`, `workspaceId`, `userId`, `role` (`owner|member`), `joinedAt`. Unique index `{ workspaceId: 1, userId: 1 }`; index `{ userId: 1, workspaceId: 1 }`.
+`memberships`: `_id`, `workspaceId`, `userId`, `managerId` (optional User ref), `jobTitle` (organizational label, not a permission), `role` (`super_admin|owner|manager|employee|it_admin|procurement|finance`), `revision`, `joinedAt`. A task assignee must have an active user account and a valid assigned membership role. `managerId` must point to an active manager in the same workspace; management updates reject self-links and cycles. Role demotion is blocked while direct reports remain. Unique index `{ workspaceId: 1, userId: 1 }`; index `{ userId: 1, workspaceId: 1 }`.
 
 Example membership:
 
@@ -75,6 +81,18 @@ Example membership:
   "joinedAt": "2026-12-16T10:05:00.000Z"
 }
 ```
+
+### member invitations
+
+`memberInvitations`: `workspaceId`, proposed `name` and normalized `email`, workspace `role`, optional `managerId` and `jobTitle`, `createdBy`, `tokenHash`, `expiresAt`, `status`, and `acceptedAt`. New accounts are not created as workspace members until the recipient sets a password through the invitation flow. Store only a hash of the random, single-use token; clear it when consumed. Invitations expire after seven days. Reissuing an email rotates the pending token and expiry.
+
+Indexes: unique `{ workspaceId: 1, email: 1 }` for pending invitations; unique `{ tokenHash: 1 }` for non-null token hashes; `{ workspaceId: 1, status: 1, expiresAt: 1 }`.
+
+### resource requests and request events
+
+`resourceRequests` stores workspace/requester IDs, an immutable manager snapshot, category, bounded description, quantity, business justification, optional needed-by/project/task references, workflow status, optional `resumeStage`, timestamps, and an integer version used for ETags. Index workspace + requester/status, workspace + manager/status, and workspace + status.
+
+`resourceRequestEvents` is append-only from the API and records workspace/request IDs, actor and role, action, stage, optional comment, and whether a Super Admin override was used. Never store credentials or API keys in request text or event comments.
 
 ### projects
 
@@ -172,6 +190,12 @@ Fields: `_id`, `recipientId`, `workspaceId`, `type`, `resourceId`, `readAt`, `cr
 ### idempotency_records
 
 Fields: `_id`, `actorId`, `scope`, `key`, `requestHash`, `status`, `responseStatus`, `responseBody`, timestamps, `expiresAt`. Unique `{ actorId: 1, scope: 1, key: 1 }`; TTL index on `expiresAt` (TTL cleanup is asynchronous). Keep key lifetime and response size bounded. Defer until core requirements pass.
+
+### performance_feedback
+
+Use an append-only `performanceFeedback` collection for manager/administrator feedback and employee responses. Store `workspaceId`, `employeeId`, `authorId`, optional `taskId`/`projectId`, category, human-entered `rating` (1–5), evidence/expectation, impact, agreed next action, optional `reviewAt`, optional audited admin reason, append-only employee responses, and timestamps. The workspace view computes an average from these entries for a selected bounded period and shows the entry count. It must not rank employees or generate an automated score. Never store leave reasons, health details, or protected-characteristic data here.
+
+Scope every query by workspace and authorized employee relationship. Index `{ workspaceId: 1, employeeId: 1, createdAt: -1 }` and `{ workspaceId: 1, authorId: 1, createdAt: -1 }`. Super-admin/owner reads and writes create audit records. The feedback collection and API are implemented; broader task-performance indicators remain planned.
 
 ## Consistency and deletion
 

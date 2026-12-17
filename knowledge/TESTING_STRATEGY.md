@@ -26,6 +26,12 @@ Use tools already present in the project; do not add multiple overlapping test f
 - Valid login succeeds; invalid credentials receive generic failure.
 - Missing, malformed, expired, or invalidated credentials cannot access protected routes.
 - Logout follows the chosen credential invalidation semantics.
+- Users can update only their own name/email and must provide the current password; duplicate email is rejected.
+- Signed-in password changes require the current password and revoke other sessions.
+- Forgot-password responses do not disclose whether an email is registered; SMTP is required and requests are rate-limited.
+- Reset tokens are stored hashed, expire, can be consumed once, and successful reset revokes all sessions.
+- Resource requests enforce workspace visibility, requester-only draft editing, assigned-manager review, IT-only technical decisions/fulfilment, Super Admin override auditing, and self-review prevention.
+- Resource requests require ETags for edits/transitions, append history atomically, distinguish approval from fulfilment, and reject credential-like text.
 
 ### CRUD and database validation
 
@@ -41,6 +47,13 @@ Use tools already present in the project; do not add multiple overlapping test f
 - Member cannot access another workspace's projects/tasks/activities.
 - Member cannot change owner-only settings or membership.
 - Assignee must be a member of the task workspace.
+- Manager cannot create projects/tasks, edit task details/status, or archive tasks; manager can reassign only an accessible task to an active direct employee report (and project member for project tasks).
+- Reassignment and due-date changes reject an assignee on approved leave for the relevant date.
+- Super Admin/Owner can take back a task; task reassignment does not alter existing feedback ratings.
+- Leave-impact review does not change task ownership until an authorized manager confirms a version-checked reassignment.
+- Reassignment recommendations exclude ineligible/on-leave candidates and expose deterministic workload factors; no eligible candidate produces an explicit escalation state.
+- Feedback averages show their date range and entry count, require evidence and a 1–5 human rating per entry, and do not rank employees.
+- Managers can access feedback only for direct reports; employees can read/respond only to their own feedback; super-admin/owner feedback access is audited.
 - Client-supplied workspace/creator/role/version fields cannot bypass permissions.
 
 ### Concurrency

@@ -51,7 +51,7 @@ Use workspace-scoped memberships and permissions. A person may have multiple per
 
 ## HTTP methods and endpoints
 
-All paths below are under `/api`. Resource-request routes are scoped to a workspace. Apply authentication and membership checks except where explicitly public.
+All paths below are under `/api/v1`. Resource-request routes are scoped to a workspace. Apply authentication and membership checks except where explicitly public. The implemented MVP covers employee requests, manager review, IT review, decisions, and explicit fulfilment; procurement, finance, full inventory, notifications, and integrations remain deferred.
 
 ### Resource requests
 
@@ -62,10 +62,11 @@ All paths below are under `/api`. Resource-request routes are scoped to a worksp
 | `GET /workspaces/:workspaceId/resource-requests/:requestId` | Employee/reviewer | Read permitted request and its current stage |
 | `PATCH /workspaces/:workspaceId/resource-requests/:requestId` | Request owner | Edit allowed fields only while `DRAFT` or `NEEDS_INFORMATION`; never patch status directly |
 | `POST /workspaces/:workspaceId/resource-requests/:requestId/submissions` | Request owner | Submit a draft or resubmit requested information; server validates required fields and advances workflow |
-| `POST /workspaces/:workspaceId/resource-requests/:requestId/decisions` | Manager, IT, or Finance according to stage | Append an approval decision and advance/reject/request information; stage and actor role are derived and verified by server |
+| `POST /workspaces/:workspaceId/resource-requests/:requestId/decisions` | Assigned Manager or IT Administrator according to stage | Append an approval decision and advance/reject/request information; stage and actor role are derived and verified by server |
 | `POST /workspaces/:workspaceId/resource-requests/:requestId/cancellations` | Request owner, if eligible | Cancel while still in an allowed pre-fulfilment state; retain history |
-| `POST /workspaces/:workspaceId/resource-requests/:requestId/purchase-orders` | Procurement/Finance | Record an approved purchase; transitions to `ORDERED` |
-| `POST /workspaces/:workspaceId/resource-requests/:requestId/fulfillments` | IT/authorized fulfiller | Record assignment/provisioning and transition to `FULFILLED` |
+| `POST /workspaces/:workspaceId/resource-requests/:requestId/fulfillments` | IT Administrator | Record manual provisioning and transition to `FULFILLED` |
+
+Implemented states are `draft`, `manager_review`, `it_review`, `needs_information`, `rejected`, `approved`, `fulfilled`, and `cancelled`. Manager approval advances to IT review; approval is not fulfilment. Rejection and information requests require a comment. A workspace Super Admin can review and decide as an audited override but cannot decide their own request. Only the requester can edit/cancel eligible requests, and every edit/action requires the current resource ETag.
 
 The decision endpoint creates an immutable decision record. Do not expose `PATCH {status:"APPROVED"}` as a shortcut; that would bypass stage/role rules and make the audit trail unreliable.
 
@@ -80,7 +81,7 @@ The decision endpoint creates an immutable decision record. Do not expose `PATCH
 | `POST /workspaces/:workspaceId/resources/:resourceId/assignments` | Assign an available tracked resource to an employee |
 | `POST /workspaces/:workspaceId/assignments/:assignmentId/returns` | Record a returned asset and make it available if appropriate |
 
-For the 72-hour MVP, do not build a complete procurement/inventory system. A fulfilment record linked to a request is enough to demonstrate the lifecycle. Add inventory and asset-return APIs only if the basic flow is already complete.
+Do not build a complete procurement/inventory system in this MVP. The fulfiller records a short manual fulfilment note in the append-only request history. Add inventory and asset-return APIs only after this request lifecycle is complete.
 
 ### Notifications (optional)
 
@@ -144,9 +145,8 @@ For a strict MVP, simplify the path to `DRAFT → SUBMITTED → MANAGER_REVIEW �
 
 ## Data written by API actions
 
-- `resourceRequests`: current request details and current workflow status.
-- `resourceApprovals`: append-only stage, decision, actor, timestamp, and comment.
-- `resourceActivities`: optional unified history of status and fulfilment changes.
+- `resourceRequests`: current request details, version, and workflow status.
+- `resourceRequestEvents`: append-only actor, role, stage, decision/action, comment, timestamp, and override flag; status updates and event inserts occur in one MongoDB transaction.
 - `resources` / `resourceAssignments`: full vision; keep separate from approval records.
 
 Write current status and its decision record consistently. Prefer a MongoDB transaction when both are separate documents and atomicity is promised. MongoDB transactions require a replica-set or sharded deployment; verify the chosen local/test database supports them.

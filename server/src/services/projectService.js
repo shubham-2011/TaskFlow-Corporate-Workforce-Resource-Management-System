@@ -6,7 +6,7 @@ import { Membership } from '../models/Membership.js';
 import { Project } from '../models/Project.js';
 import { listTasks } from './taskService.js';
 
-const canManageProjects = (role) => ['super_admin', 'owner', 'manager'].includes(role);
+const canManageProjects = (role) => ['super_admin', 'owner'].includes(role);
 
 function assertCanManage(role) {
   if (!canManageProjects(role)) {

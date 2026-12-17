@@ -9,15 +9,15 @@
 - Validate all query, path, and body input with allowlisted schemas.
 - List responses are paginated; never return unbounded collections.
 - The browser communicates with Express over HTTP(S); only the Express server communicates with MongoDB through Mongoose. Never connect React directly to MongoDB.
-- The selected application API style is REST over HTTPS with JSON. GraphQL and WebSockets are not part of the MVP.
+- Current resource and workflow operations use REST over HTTPS with JSON, as required by the assessment. Choose a different communication pattern only when a specific interaction needs it; REST is not a blanket requirement for future features. GraphQL and live event delivery are not part of the MVP.
 
 ### Why REST for TaskFlow?
 
-TaskFlow has one React client and standard project/task operations, so REST endpoints are simpler to implement, authorize, document, and test. GraphQL would add schema/resolver complexity without a current need for flexible nested queries. WebSockets are unnecessary for CRUD or stale-edit detection: REST returns `409 VERSION_CONFLICT`, and the client reloads the latest task through GET.
+TaskFlow currently has one React client and standard resource/workflow operations, so REST endpoints are straightforward to implement, authorize, document, and test. GraphQL would add schema/resolver complexity without a current need for flexible nested queries. REST also handles stale-edit detection: it returns `409 VERSION_CONFLICT`, and the client reloads the latest task through GET.
 
-If live board updates become necessary later, retain REST as the source of truth and add WebSockets only to broadcast `task.updated` notifications. Clients should fetch current authorized data over REST after receiving an event. Do not send database credentials or connect clients directly to MongoDB.
+If users later need server-to-browser live notifications, prefer Server-Sent Events (SSE), a one-way event stream, while keeping REST as the source of truth for reads and writes. For example, an authorized `task.updated` event can prompt clients to fetch current task data through REST. Use WebSockets only if a feature needs sustained two-way communication, such as live presence or collaboration. Do not send database credentials or connect clients directly to MongoDB.
 
-**TaskFlow decision:** REST is the required MVP communication. WebSockets are an optional future addition for instant team updates; they do not replace REST or MongoDB-backed authorization. A socket event should contain only enough information to tell clients what changed (for example `workspaceId`, `taskId`, and `version`), and only authorized workspace members may receive it. Fetch the full current task through REST after the event.
+**TaskFlow decision:** REST is the required MVP API for resource operations. SSE is the preferred future channel for one-way live notifications; WebSockets are reserved for a demonstrated two-way use case. Neither event channel replaces REST or MongoDB-backed authorization. An event should contain only enough information to tell clients what changed (for example `workspaceId`, `taskId`, and `version`), and only authorized workspace members may receive it. Fetch the full current task through REST after the event.
 
 ## How components communicate
 
@@ -90,12 +90,18 @@ Never return stack traces, password hashes, JWTs, or database internals.
 | Method / path | Auth | Request | Success | Errors |
 | --- | --- | --- | --- | --- |
 | `POST /auth/register` | Public | `{name,email,password}` | `201 {data:{user,workspace|null}}`; only the initial account bootstraps a workspace and `super_admin`; later users remain unassigned until an authorized admin adds them | `400` invalid, `409` email exists, `429` rate limit |
+| `POST /auth/email-availability` | Public, rate-limited, CSRF protected | `{email}` | `200 {data:{available:boolean}}`; Bloom-filter negative skips the lookup, possible matches are confirmed against MongoDB | `400` invalid email, `429` |
+| `POST /auth/accept-invitation` | Public, rate-limited | `{token,password}`; password is at least 12 characters | `201 {data:{user}}`; token must be unused and unexpired; creates user and membership transactionally | `400` invalid/expired token, `409` email already registered, `429` |
 | `POST /auth/login` | Public | `{email,password}` | `200 {data:{user}}`; establish session/token | `400` invalid shape, `401` invalid credentials, `429` |
+| `POST /auth/forgot-password` | Public, rate-limited | `{email}` | `202` generic response; sends a one-time email link when an active account matches | `400` invalid email, `429`; `503` email delivery not configured |
+| `POST /auth/reset-password` | Public, rate-limited | `{token,password}`; password is at least 12 characters | `204`; consumes the 30-minute token and revokes all sessions | `400` invalid/expired token, `429` |
 | `POST /auth/refresh` | Refresh credential | Cookie/session as designed | `200 {data:{user}}`; rotate refresh credential if implemented | `401` invalid/expired, `429` |
 | `POST /auth/logout` | Authenticated | No body | `204`; clear browser credential and revoke server-side session if implemented | `401` |
 | `GET /auth/me` | Authenticated | None | `200 {data:{user}}` | `401` |
+| `PATCH /auth/me` | Authenticated | `{name,email,currentPassword}` | `200 {data:{user}}`; update the caller's details after password verification | `400` invalid, `401` incorrect current password, `409` email exists |
+| `POST /auth/change-password` | Authenticated | `{currentPassword,newPassword}`; new password at least 12 characters | `204`; keeps current session and revokes other sessions | `400` invalid, `401` incorrect current password |
 
-Use a generic login failure message to avoid account enumeration. Registration password policy must be documented and tested.
+Use generic login and forgot-password responses to avoid account enumeration. Profile changes require current-password confirmation. Registration password policy must be documented and tested.
 
 The client sends JSON to these routes. If authentication uses an HttpOnly cookie, the browser attaches it automatically when configured; React must not read or return the JWT in JSON. Cookie-authenticated state-changing requests require the selected CSRF defense.
 
@@ -105,24 +111,24 @@ All project paths are scoped under workspace so access checks are unambiguous.
 
 | Method / path | Request | Success | Authorization and errors |
 | --- | --- | --- | --- |
-| `POST /workspaces/:workspaceId/projects` | `{name,description?,managerId?,memberIds?,startDate?,dueDate?}` | `201 {data:project}` with `ETag` | Super admin, owner, or manager; manager and members must belong to workspace |
+| `POST /workspaces/:workspaceId/projects` | `{name,description?,managerId?,memberIds?,startDate?,dueDate?}` | `201 {data:project}` with `ETag` | Super admin only; manager and members must belong to workspace |
 | `GET /workspaces/:workspaceId/projects` | `page,limit,search?,status?,sortBy?,sortOrder?` | Paginated list | Workspace members; employees see projects they belong to |
 | `GET /workspaces/:workspaceId/projects/:projectId` | None | `{data:project}` with `ETag` | Workspace/project member; `404` also conceals inaccessible projects |
-| `PATCH /workspaces/:workspaceId/projects/:projectId` | Allowlisted fields and `If-Match` | Updated project with new `ETag` | Super admin, owner, or manager; stale version returns `409` |
-| `DELETE /workspaces/:workspaceId/projects/:projectId` | `If-Match` | `200 {data:project}`; soft archive | Super admin, owner, or manager; stale version returns `409` |
+| `PATCH /workspaces/:workspaceId/projects/:projectId` | Allowlisted fields and `If-Match` | Updated project with new `ETag` | Super admin or owner; stale version returns `409` |
+| `DELETE /workspaces/:workspaceId/projects/:projectId` | `If-Match` | `200 {data:project}`; soft archive | Super admin or owner; stale version returns `409` |
 | `GET /workspaces/:workspaceId/projects/:projectId/tasks` | Task filters and pagination | Paginated tasks | Project access is verified before listing |
 
 ## Tasks
 
 | Method / path | Request | Success | Authorization and errors |
 | --- | --- | --- | --- |
-| `POST /workspaces/:workspaceId/tasks` | `{projectId?,title,description?,assigneeId?,priority?,dueDate?}` | `201 {data:task}` with `ETag` | Workspace member; project and assignee membership validated |
+| `POST /workspaces/:workspaceId/tasks` | `{projectId?,title,description?,assigneeId?,priority?,dueDate?}` | `201 {data:task}` with `ETag` | Super admin, owner, or employee; managers cannot create tasks. Assignee must be active and, for project tasks, a project member |
 | `GET /workspaces/:workspaceId/tasks` | `projectId?,assigneeId?,status?,priority?,dueBefore?,dueAfter?,sortBy?,sortOrder?,page?,limit?` | Paginated task list | Member; allowlisted filters, bounded `limit`; `400`, `401`, `403`, `404` |
 | `GET /workspaces/:workspaceId/tasks/:taskId` | None | `{data:task}` with `ETag` | Authorized workspace/project member, creator, assignee, or manager |
-| `PATCH /workspaces/:workspaceId/tasks/:taskId` | Allowlisted patch body and resource ETag in `If-Match` | `{data:task}`; version increments and response includes updated `ETag` | Member with update permission; stale version returns `409`, missing precondition `428` |
-| `PATCH /workspaces/:workspaceId/tasks/:taskId/status` | `{status}` and `If-Match` | Updated task with ETag | Creator, assignee, or manager |
-| `PATCH /workspaces/:workspaceId/tasks/:taskId/assignee` | `{assigneeId}` and `If-Match` | Updated task with ETag | Super admin, owner, or manager |
-| `DELETE /workspaces/:workspaceId/tasks/:taskId` | `If-Match` header; no body | `204`; set `archivedAt` and hide from default lists | Creator or manager; stale version returns `409`, missing precondition `428` |
+| `PATCH /workspaces/:workspaceId/tasks/:taskId` | Allowlisted patch body and resource ETag in `If-Match` | `{data:task}`; version increments and response includes updated `ETag` | Super admin/owner or task creator; managers cannot edit task details. Stale version returns `409`, missing precondition `428` |
+| `PATCH /workspaces/:workspaceId/tasks/:taskId/status` | `{status}` and `If-Match` | Updated task with ETag | Super admin/owner, task creator, or assignee; managers cannot change status |
+| `PATCH /workspaces/:workspaceId/tasks/:taskId/assignee` | `{assigneeId}` and `If-Match` | Updated task with ETag | Super admin/owner: eligible active workspace/project member; manager: eligible active direct employee report (and project member for project tasks); target must not be on approved leave for the task date |
+| `DELETE /workspaces/:workspaceId/tasks/:taskId` | `If-Match` header; no body | `204`; set `archivedAt` and hide from default lists | Super admin/owner or task creator; managers cannot archive tasks. Stale version returns `409`, missing precondition `428` |
 
 The server returns a strong `ETag` for an individual task or project, derived from its type, identity, and version (for example `"task-<id>-v4"`). The client sends that exact value in `If-Match` when editing or archiving. The stored `version` remains server-managed; the client never sends a `version` field in a JSON body. A stale precondition returns `409 TASK_VERSION_CONFLICT` or `409 PROJECT_VERSION_CONFLICT`. A conventional HTTP conditional request often uses `412 Precondition Failed`; this API deliberately standardizes on `409` for the required conflict behavior.
 
@@ -168,14 +174,14 @@ Activity is read-only to ordinary clients; service writes it from successful dom
 | Method / path | Request | Success | Authorization and errors |
 | --- | --- | --- | --- |
 | `POST /workspaces/:workspaceId/leave-requests` | Leave type, date-only range, optional private reason | `201` draft with resource ETag | Workspace member; reason is returned only to requester/assigned approver |
-| `GET /workspaces/:workspaceId/leave-requests` | `status?,page?,limit?` | Paginated requests owned by caller or assigned to caller as approver | Workspace member; does not expose unrelated leave |
-| `GET /workspaces/:workspaceId/leave-requests/:requestId` | None | Request with ETag | Requester or assigned approver; otherwise concealed with `404` |
+| `GET /workspaces/:workspaceId/leave-requests` | `status?,page?,limit?` | Paginated requests owned by caller or assigned to caller as approver; Super Admin also sees all pending requests | Workspace member; non-admin does not expose unrelated leave |
+| `GET /workspaces/:workspaceId/leave-requests/:requestId` | None | Request with ETag | Requester, assigned approver, or Super Admin; otherwise concealed with `404` |
 | `POST /workspaces/:workspaceId/leave-requests/:requestId/submit` | `If-Match` | Pending request with assigned manager | Requester only; rejects overlapping pending/approved leave and missing/ambiguous approver |
-| `POST /workspaces/:workspaceId/leave-requests/:requestId/approve` | `If-Match`, optional `{reason}` | Approved request | Assigned active manager only; self-approval is forbidden |
-| `POST /workspaces/:workspaceId/leave-requests/:requestId/reject` | `If-Match`, mandatory `{reason}` | Rejected request | Assigned active manager only |
+| `POST /workspaces/:workspaceId/leave-requests/:requestId/approve` | `If-Match`, optional `{reason}` | Approved request | Assigned active manager or Super Admin override; self-approval is forbidden |
+| `POST /workspaces/:workspaceId/leave-requests/:requestId/reject` | `If-Match`, mandatory `{reason}` | Rejected request | Assigned active manager or Super Admin override |
 | `POST /workspaces/:workspaceId/leave-requests/:requestId/cancel` | `If-Match` | Cancelled draft/pending request | Requester only; approved leave needs a separate policy |
-| `GET /workspaces/:workspaceId/leave-requests/:requestId/impact` | None | Open assigned tasks due during the leave period | Requester or assigned approver; recommendations require manager confirmation |
-| `GET /workspaces/:workspaceId/leave-requests/:requestId/events` | None | Bounded server-generated history | Requester or assigned approver |
+| `GET /workspaces/:workspaceId/leave-requests/:requestId/impact` | None | Open assigned tasks due during leave; planned response extension includes eligible replacement candidates and workload-fit factors | Requester, assigned approver, or Super Admin for a pending request; private reasons are excluded; recommendations require manager confirmation |
+| `GET /workspaces/:workspaceId/leave-requests/:requestId/events` | None | Bounded server-generated history | Requester, assigned approver, or Super Admin for a pending request |
 
 Leave dates are UTC calendar dates. `half_day` requires one date and a morning/afternoon period. Leave balances, schedules, holidays, task reassignment, handover, and delegated approvals are not yet implemented.
 
@@ -184,25 +190,61 @@ Leave dates are UTC calendar dates. `half_day` requires one date and a morning/a
 | Method / path | Request | Success | Authorization and errors |
 | --- | --- | --- | --- |
 | `GET /workspaces` | Query none or pagination if multiple workspaces are supported | `200 {data:[...]}` for caller memberships | Authenticated user sees only their memberships; `401` |
-| `POST /workspaces/:workspaceId/members` | `{email}` for an already-registered account | `201 {data:{membership}}` | Owner only; normalize email and ensure account exists; `400`, `401`, `403`, `404`, `409` if already a member |
-| `GET /workspaces/:workspaceId/members` | Pagination if needed | `200 {data:[...]}` | Workspace member; `401`, `403`, `404` |
+| `GET /workspaces/:workspaceId/member-candidates?search=` | At least two characters of a name or email | `200 {data:[{id,name,email}]}`; maximum 20 | Super admin or manager; returns active accounts with no workspace memberships |
+| `POST /workspaces/:workspaceId/members` | `{name?,email,role?,managerId?,jobTitle?}` | `201 {data:{user,membership}}` for an existing account, or `201 {data:{invitationUrl,expiresAt}}` for a new account | Super admin or manager; manager additions are forced to employee role under that manager; new account requires name; invite URL is a one-time bearer secret |
+| `GET /workspaces/:workspaceId/members` | Pagination if needed | `200 {data:[{user,role,managerId,jobTitle,joinedAt}]}` | Workspace member; user projection includes `id`, `name`, `email`, and `active` |
+| `PATCH /workspaces/:workspaceId/members/:userId` | Allowlisted `{role?,managerId?,jobTitle?}` | `200 {data:{workspaceId,userId,role,managerId,jobTitle}}` | Super admin may manage roles and hierarchy. A manager may change only a direct employee report's hierarchy/job title and cannot change workspace roles; cycles are rejected and role demotion is blocked while direct reports remain |
 | `GET /workspaces/:workspaceId/dashboard/summary` | None | Real counts for assigned tasks/projects or workspace tasks by role | Workspace member; counts exclude archived tasks; `401`, `403`, `404` |
 | `GET /users/me` | None | `200 {data:{user}}` | Authenticated user only; `401` |
 | `PATCH /users/me` | Allowlisted `{name?}` | `200 {data:{user}}` | Authenticated user; `400`, `401` |
 
-Adding a member by email is not email invitation delivery. Only allow an existing registered account in this MVP; invitation tokens and email are deferred.
+New-account invitations are not emailed because no email provider is configured. The super admin receives a single-use setup link valid for seven days and must share it privately. Only a SHA-256 hash of the random invitation token is stored; the link response is marked `Cache-Control: no-store`. Re-submitting the same pending email rotates the token and invalidates the previous link. Existing registered accounts are linked immediately without changing their profile name or password.
+
+The registration email status uses a server-side encoded Bloom filter built at startup and updated after account/invitation creation. A negative result avoids a database read; a possible match is checked exactly against MongoDB. The unique email index remains the final duplicate-prevention guarantee.
 
 ## Workspace and membership
 
 For an assessment MVP, create the initial workspace with the registering user and seed/add members through a documented dev-only process if invitations are out of scope. Never expose a development membership bypass in production.
 
-Optional endpoints if implemented:
+Implemented membership endpoints:
 
-- `POST /workspaces` create workspace.
-- `GET /workspaces` list caller memberships.
-- `POST /workspaces/:id/members` invite/add a member (owner only).
-- `PATCH /workspaces/:id/members/:userId` change role (owner only).
-- `DELETE /workspaces/:id/members/:userId` remove member (owner only).
+- `GET /workspaces` lists caller memberships.
+- `GET /workspaces/:workspaceId/member-candidates` searches only active accounts that have not joined any workspace, limiting directory exposure (super admin or manager).
+- `POST /workspaces/:workspaceId/members` links an existing account or creates a new-account invitation (super admin or manager; manager-created memberships are employees reporting to that manager).
+- `POST /auth/accept-invitation` sets the new account password and creates its membership in a MongoDB transaction.
+- `GET /workspaces/:workspaceId/members` returns workspace members and reporting lines.
+- `PATCH /workspaces/:workspaceId/members/:userId` updates workspace role, job title, and/or reporting line (super admin); managers can change only direct-report hierarchy/job-title fields.
+
+Invitation email delivery, invitation listing/revocation, workspace creation, and member removal remain future work.
+
+## Resource requests
+
+| Method / path | Request | Success | Authorization and errors |
+| --- | --- | --- | --- |
+| `POST /workspaces/:workspaceId/resource-requests` | Category, description, quantity, business justification, optional needed-by/project/task | `201` draft with ETag and `Location` | Workspace member; credentials are rejected |
+| `GET /workspaces/:workspaceId/resource-requests` | `status?,category?,page?,limit?` | Paginated requests visible to caller | Requester; assigned manager stage; IT review/fulfilment queue; Super Admin/owner oversight |
+| `GET /workspaces/:workspaceId/resource-requests/:id` | None | Request with ETag | Same role-scoped access as list; concealed with `404` otherwise |
+| `PATCH /workspaces/:workspaceId/resource-requests/:id` | Allowlisted request details and `If-Match` | Updated request and ETag | Requester, only while draft or needs information |
+| `POST /workspaces/:workspaceId/resource-requests/:id/submissions` | `If-Match` | Submitted or resumed at required review stage | Requester; requires assigned manager unless Super Admin |
+| `POST /workspaces/:workspaceId/resource-requests/:id/decisions` | `{decision,comment?}` and `If-Match` | Updated request and ETag | Assigned manager or IT Administrator for current stage; Super Admin override is audited; self-decision forbidden |
+| `POST /workspaces/:workspaceId/resource-requests/:id/cancellations` | `If-Match` | Cancelled request and ETag | Requester, only before decision/fulfilment |
+| `POST /workspaces/:workspaceId/resource-requests/:id/fulfillments` | `{details?}` and `If-Match` | Fulfilled request and ETag | IT Administrator or Super Admin, only after approval; self-fulfilment forbidden |
+| `GET /workspaces/:workspaceId/resource-requests/:id/events` | None | Ordered append-only history | Same role-scoped access as request detail |
+
+Use workflow commands for submit/decision/cancel/fulfilment. Do not expose a status patch or treat approval as fulfilment. Procurement, finance review, inventory, and licence allocation remain deferred; see [RESOURCE_MANAGEMENT_API.md](./RESOURCE_MANAGEMENT_API.md).
+
+## Performance indicators and feedback
+
+Evidence-based feedback, employee responses, and average human-entered ratings are implemented. Historical productivity indicators and leave-cover recommendations remain planned. See [PERFORMANCE_AND_REASSIGNMENT_PLAN.md](./PERFORMANCE_AND_REASSIGNMENT_PLAN.md) for the role matrix, rating guardrails, recommendation formula, privacy rules, and tests.
+
+| Method / path | Purpose | Authorization |
+| --- | --- | --- |
+| `GET /workspaces/:workspaceId/performance?from=&to=&memberId=` | Bounded, contextual task indicators (planned) | Manager: direct reports; super admin/owner: workspace |
+| `GET /workspaces/:workspaceId/members/:memberId/feedback?from=&to=&page=&limit=` | Paginated feedback and average rating for the selected period | Employee: self; manager: direct reports; super admin/owner: workspace; privileged reads are audited |
+| `POST /workspaces/:workspaceId/members/:memberId/feedback` | Append a 1–5-rated, evidence-based feedback entry | Direct manager for report; super admin/owner with an audited reason |
+| `POST /workspaces/:workspaceId/feedback/:feedbackId/responses` | Append an employee response/acknowledgement | Feedback subject only |
+
+Show the average of explicit feedback ratings with its entry count and selected period; do not rank employees or present this as an automated score. Historical completion/on-time rates remain unavailable until task completion timestamps and assignment history support correct attribution.
 
 ## Validation and HTTP status policy
 

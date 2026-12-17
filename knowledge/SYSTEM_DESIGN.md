@@ -14,9 +14,9 @@ Use a **modular monolith**: one React SPA, one Express API process, and MongoDB.
 
 ## Client/server communication choice
 
-### MVP: REST over HTTPS
+### MVP: REST over HTTPS for resources
 
-Use REST for all React-to-Express communication. The application mainly performs ordinary resource operations (read projects/tasks, create tasks, update status, archive tasks), which map directly to HTTP methods and are straightforward to validate, secure, document, and test.
+Use REST over HTTPS for current React-to-Express resource reads and writes. The application mainly performs ordinary resource operations (read projects/tasks, create tasks, update status, archive tasks), which map directly to HTTP methods and are straightforward to validate, secure, document, and test. Choose other communication patterns for interactions REST does not serve well; do not make REST a blanket rule for future features.
 
 ```text
 React SPA -- HTTPS + JSON REST requests --> Express API -- Mongoose --> MongoDB
@@ -39,15 +39,13 @@ GraphQL is useful when clients need many different nested data shapes or must co
 
 Consider GraphQL later only if multiple clients develop substantially different data requirements or REST responses become inefficient despite focused endpoints.
 
-### Why not WebSockets now?
+### Live updates: SSE first, WebSockets only for two-way needs
 
-WebSockets provide a persistent, two-way connection for live events. TaskFlow does not need them to implement optimistic concurrency: the API can reject a stale write with HTTP 409, and the user can fetch the latest task over REST.
+TaskFlow does not need a persistent connection to implement optimistic concurrency: the API can reject a stale write with HTTP 409, and the user can fetch the latest task over REST. There is no live-notification requirement in the current MVP, so do not add an event stream yet.
+
+If a later feature needs one-way server-to-browser notifications (for example, task or approval status changes), prefer Server-Sent Events (SSE). Authenticate the stream, authorize its workspace scope, and send minimal event metadata; clients then fetch current authorized data through REST. Use WebSockets only for a demonstrated need for two-way communication, such as live presence or collaborative editing.
 
 For the assessment, refresh task data after a successful update, when the user returns to a task, or when they press “Refresh”. Do not promise instant cross-user updates.
-
-Consider WebSockets later for live board updates, presence, or instant notifications. Keep REST for creating/updating data; use the socket only to broadcast events such as `task.updated`. A receiving client then fetches the latest authorized task from REST. This avoids making a socket event the source of truth.
-
-SSE (Server-Sent Events) is another future option if the app only needs one-way server-to-browser notifications. It is not needed for the MVP either.
 
 ### Communication decision summary
 
@@ -55,18 +53,20 @@ SSE (Server-Sent Events) is another future option if the app only needs one-way 
 | --- | --- | --- |
 | Read/create/update/archive resources | REST over HTTPS | Direct fit for CRUD and assessment workflows |
 | Complex graph-shaped client queries | Not needed; reconsider GraphQL only if this appears | One client and simple domain model |
-| Live collaboration events | Not in MVP; REST refresh is enough | Avoid persistent connection, reconnect, and scaling complexity |
+| One-way live notifications | Not in MVP; prefer SSE if required later | Fits server-to-browser updates without a two-way socket |
+| Live collaboration / presence | Not in MVP; consider WebSockets only if required | Use only when clients need sustained two-way communication |
 | Backend-to-database communication | Mongoose/MongoDB driver | Database access stays on the server |
 
-### TaskFlow's final communication choice
+### TaskFlow's communication choice
 
-Use **REST + optional WebSockets**, not GraphQL:
+Use **REST for current resources and actions; add the protocol that fits a future interaction**:
 
-- REST remains the required API and source of truth for all reads and writes.
-- If live updates are implemented later, the React client opens an authenticated WebSocket connection.
-- After a task write succeeds in MongoDB, the server may broadcast a small `task.updated` event to authorized members of that workspace.
-- The event is only a notification; clients fetch the latest task from REST. Do not trust a socket payload as the authoritative task record.
-- Never broadcast an event before the database write succeeds. Authenticate the socket and authorize workspace membership before joining workspace channels.
+- REST remains the required API and source of truth for current resource reads and writes.
+- If one-way live notifications are needed later, the React client opens an authenticated SSE stream scoped to its authorized workspace.
+- After a task write succeeds in MongoDB, the server may emit a small `task.updated` event to authorized members of that workspace.
+- The event is only a notification; clients fetch the latest task from REST. Do not trust an event payload as the authoritative task record.
+- Never emit an event before the database write succeeds. Authenticate the stream and authorize workspace membership before subscribing it to workspace events.
+- Use GraphQL only if real client requirements emerge for flexible, nested reads that focused REST endpoints cannot serve efficiently.
 
 Example event (future enhancement only):
 
@@ -79,7 +79,7 @@ Example event (future enhancement only):
 }
 ```
 
-For the assessment timeline, implement REST only unless the core workflows are finished and there is time to test socket authentication, workspace isolation, reconnect behavior, and duplicate/out-of-order events.
+For the assessment timeline, implement REST only unless the core workflows are finished and a live-update requirement is agreed. If SSE is added, test stream authentication, workspace isolation, reconnect behavior, and duplicate/out-of-order events.
 
 ```mermaid
 flowchart LR
@@ -117,7 +117,7 @@ The MVP has one API and one database; a gateway and service boundaries would add
 - Protect state-changing cookie-authenticated requests against CSRF using Origin checks and an explicit CSRF token strategy.
 - Validate issuer/audience/expiry and signing secret; rotate refresh tokens if implemented.
 - Add workspace membership checks to every workspace/project/task/activity operation. A valid JWT alone does not grant resource access.
-- MVP roles: `owner` and `member`; expand only for a clear use case.
+- Workspace roles include `super_admin`, `owner`, `manager`, and `employee`. Managers may manage direct-report hierarchy and reassign accessible tasks only to direct employee reports (project tasks also require project membership), but cannot create projects/tasks or edit task details/status. Keep role checks in the API; route guards are only a UX aid. Add specialized IT/procurement/finance permissions only with their corresponding workflows.
 
 For assessment time, one short-lived access-token design may be selected if it is implemented safely and documented. Do not store long-lived credentials in localStorage. Do not claim a production-grade refresh/revocation system unless implemented and tested.
 

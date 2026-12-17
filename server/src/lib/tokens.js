@@ -11,6 +11,11 @@ export function hashRefreshToken(tokenSecret) {
   return createHash('sha256').update(tokenSecret).digest('hex');
 }
 
+export function makeOpaqueToken() {
+  const token = randomBytes(32).toString('base64url');
+  return { token, tokenHash: hashRefreshToken(token) };
+}
+
 export function makeRefreshToken(sessionId) {
   const secret = randomBytes(32).toString('base64url');
   return { token: `${sessionId}.${secret}`, secret };

@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 const auditEventSchema = new mongoose.Schema(
   {
     actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    targetId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     workspaceId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Workspace',
