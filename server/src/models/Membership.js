@@ -21,6 +21,7 @@ const membershipSchema = new mongoose.Schema(
     managerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     jobTitle: { type: String, trim: true, maxlength: 80, default: '' },
     revision: { type: Number, default: 0, min: 0 },
+    approvalDelegationVersion: { type: Number, default: 0, min: 0 },
     role: { type: String, enum: WORKSPACE_ROLES, required: true, default: 'employee' },
     joinedAt: { type: Date, default: Date.now },
   },

@@ -1,4 +1,4 @@
-import { parseIfMatch, setVersionEtag } from '../lib/versionHeader.js';
+import { setVersionEtag } from '../lib/versionHeader.js';
 import {
   cancelResourceRequest,
   createResourceRequest,
@@ -7,6 +7,8 @@ import {
   getResourceRequest,
   listResourceRequestEvents,
   listResourceRequests,
+  orderResourceRequest,
+  receiveResourceRequest,
   submitResourceRequest,
   updateResourceRequest,
 } from '../services/resourceRequestService.js';
@@ -139,6 +141,40 @@ export async function fulfillResourceRequestController(req, res, next) {
       role: req.membership.role,
       ifMatch: req.get('If-Match'),
       details: req.validatedBody.details,
+    });
+    setVersionEtag(res, 'resource', request._id, request.version);
+    return res.json({ data: request });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function orderResourceRequestController(req, res, next) {
+  try {
+    const request = await orderResourceRequest({
+      workspaceId: req.params.workspaceId,
+      requestId: req.params.requestId,
+      userId: req.auth.userId,
+      role: req.membership.role,
+      ifMatch: req.get('If-Match'),
+      body: req.validatedBody,
+    });
+    setVersionEtag(res, 'resource', request._id, request.version);
+    return res.json({ data: request });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function receiveResourceRequestController(req, res, next) {
+  try {
+    const request = await receiveResourceRequest({
+      workspaceId: req.params.workspaceId,
+      requestId: req.params.requestId,
+      userId: req.auth.userId,
+      role: req.membership.role,
+      ifMatch: req.get('If-Match'),
+      notes: req.validatedBody.notes,
     });
     setVersionEtag(res, 'resource', request._id, request.version);
     return res.json({ data: request });

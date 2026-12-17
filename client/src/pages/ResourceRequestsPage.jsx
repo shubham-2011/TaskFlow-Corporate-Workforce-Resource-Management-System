@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import ApprovalDelegationsPanel from '../components/ApprovalDelegationsPanel';
+import InventoryProcurementPanel from '../components/InventoryProcurementPanel';
+import NotificationInbox from '../components/NotificationInbox';
 import { api } from '../services/api';
 
 const categories = [
@@ -15,15 +18,27 @@ const statuses = {
   draft: 'Draft',
   manager_review: 'Manager review',
   it_review: 'IT review',
+  finance_review: 'Finance review',
   needs_information: 'Needs information',
   rejected: 'Rejected',
   approved: 'Approved',
+  ordered: 'Ordered',
   fulfilled: 'Fulfilled',
   cancelled: 'Cancelled',
 };
 
 function requestMessage(error) {
-  return error.response?.data?.error?.message ?? 'Something went wrong. Please try again.';
+  const apiError = error.response?.data?.error;
+  const details = Array.isArray(apiError?.details)
+    ? apiError.details
+      .map((detail) => {
+        const path = Array.isArray(detail.path) ? detail.path.join('.') : '';
+        return [path, detail.message].filter(Boolean).join(': ');
+      })
+      .filter(Boolean)
+    : [];
+  if (details.length) return `${apiError.message}: ${details.join('; ')}`;
+  return apiError?.message ?? 'Something went wrong. Please try again.';
 }
 
 function requestEtag(request) {
@@ -36,6 +51,8 @@ function toRequestBody(form) {
     description: form.description,
     quantity: Number(form.quantity),
     businessJustification: form.businessJustification,
+    requiresPurchase: Boolean(form.requiresPurchase),
+    ...(form.estimatedCost !== '' ? { estimatedCost: Number(form.estimatedCost) } : {}),
     ...(form.neededBy ? { neededBy: form.neededBy } : {}),
     ...(form.projectId ? { projectId: form.projectId } : {}),
     ...(form.taskId ? { taskId: form.taskId } : {}),
@@ -48,6 +65,8 @@ function emptyForm() {
     description: '',
     quantity: '1',
     businessJustification: '',
+    requiresPurchase: false,
+    estimatedCost: '',
     neededBy: '',
     projectId: '',
     taskId: '',
@@ -65,6 +84,7 @@ export default function ResourceRequestsPage() {
   const [editingRequest, setEditingRequest] = useState(null);
   const [comments, setComments] = useState({});
   const [fulfillmentDetails, setFulfillmentDetails] = useState({});
+  const [orderDrafts, setOrderDrafts] = useState({});
   const [events, setEvents] = useState({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -76,8 +96,14 @@ export default function ResourceRequestsPage() {
     [workspaces, workspaceId],
   );
   const role = activeWorkspace?.role;
+  const canRelateAnyTask = ['super_admin', 'owner', 'manager'].includes(role);
   const visibleTasks = tasks.filter((task) => (
-    !form.projectId || String(task.projectId) === form.projectId
+    (!form.projectId || String(task.projectId) === form.projectId)
+    && (
+      canRelateAnyTask
+      || (role === 'employee'
+        && [task.assigneeId, task.createdBy].some((id) => String(id) === user?.id))
+    )
   ));
 
   useEffect(() => {
@@ -141,10 +167,14 @@ export default function ResourceRequestsPage() {
   function startEditing(request) {
     setEditingRequest(request);
     setForm({
-      category: request.category,
+      category: categories.some((category) => category.value === request.category)
+        ? request.category
+        : 'other',
       description: request.description,
       quantity: String(request.quantity),
       businessJustification: request.businessJustification,
+      requiresPurchase: Boolean(request.requiresPurchase),
+      estimatedCost: request.estimatedCost != null ? String(request.estimatedCost) : '',
       neededBy: request.neededBy ? request.neededBy.slice(0, 10) : '',
       projectId: request.projectId ?? '',
       taskId: request.taskId ?? '',
@@ -238,9 +268,10 @@ export default function ResourceRequestsPage() {
   }
 
   function canReview(request) {
-    return (role === 'super_admin' && ['manager_review', 'it_review'].includes(request.status))
+    return (role === 'super_admin' && ['manager_review', 'it_review', 'finance_review'].includes(request.status))
       || (request.status === 'manager_review' && role === 'manager' && request.managerId === user?.id)
-      || (request.status === 'it_review' && role === 'it_admin');
+      || (request.status === 'it_review' && role === 'it_admin')
+      || (request.status === 'finance_review' && ['finance', 'procurement'].includes(role));
   }
 
   return (
@@ -268,6 +299,7 @@ export default function ResourceRequestsPage() {
           Request hardware, software, access, or cloud resources. Approval is separate from fulfilment.
           Never enter passwords, API keys, or other credentials here.
         </p>
+        {activeWorkspace && <NotificationInbox workspaceId={workspaceId} />}
         {workspaces.length === 0 && !loading && (
           <p className="empty-state">Join a workspace before requesting resources.</p>
         )}
@@ -326,6 +358,27 @@ export default function ResourceRequestsPage() {
                   value={form.neededBy}
                   onChange={(event) => setForm({ ...form, neededBy: event.target.value })}
                 />
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={form.requiresPurchase}
+                    onChange={(event) => setForm({ ...form, requiresPurchase: event.target.checked })}
+                  />
+                  {' '}Requires purchase / finance approval
+                </label>
+                {form.requiresPurchase && (
+                  <>
+                    <label htmlFor="resource-estimated-cost">Estimated cost (optional)</label>
+                    <input
+                      id="resource-estimated-cost"
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={form.estimatedCost}
+                      onChange={(event) => setForm({ ...form, estimatedCost: event.target.value })}
+                    />
+                  </>
+                )}
                 <label htmlFor="resource-project">Related project (optional)</label>
                 <select
                   id="resource-project"
@@ -359,6 +412,8 @@ export default function ResourceRequestsPage() {
               </form>
             </section>
 
+            <ApprovalDelegationsPanel workspaceId={workspaceId} role={role} />
+
             <section className="account-card resource-list" aria-labelledby="resource-list-heading">
               <div className="resource-list-heading">
                 <div>
@@ -382,7 +437,7 @@ export default function ResourceRequestsPage() {
                         <div className="resource-card-heading">
                           <div>
                             <strong>{request.description}</strong>
-                            <span>{request.requesterName} · {categories.find((item) => item.value === request.category)?.label ?? request.category} · Qty {request.quantity}</span>
+                            <span>{request.requesterName} · {categories.find((item) => item.value === request.category)?.label ?? 'Other'} · Qty {request.quantity}</span>
                           </div>
                           <span className={`leave-status resource-status-${request.status}`}>
                             {statuses[request.status] ?? request.status}
@@ -467,9 +522,76 @@ export default function ResourceRequestsPage() {
                               </div>
                             </div>
                           )}
+                          {['procurement', 'finance', 'super_admin'].includes(role)
+                            && !isOwner
+                            && request.requiresPurchase
+                            && request.status === 'approved'
+                            && !request.receivedAt && (
+                              <div className="resource-review-controls">
+                                <input
+                                  type="text"
+                                  placeholder="Vendor name"
+                                  value={orderDrafts[request._id]?.vendor ?? ''}
+                                  onChange={(event) => setOrderDrafts((prev) => ({
+                                    ...prev,
+                                    [request._id]: { ...(prev[request._id] ?? {}), vendor: event.target.value },
+                                  }))}
+                                />
+                                <input
+                                  type="number"
+                                  required
+                                  min={0}
+                                  placeholder="Order amount"
+                                  value={orderDrafts[request._id]?.amount ?? ''}
+                                  onChange={(event) => setOrderDrafts((prev) => ({
+                                    ...prev,
+                                    [request._id]: { ...(prev[request._id] ?? {}), amount: event.target.value },
+                                  }))}
+                                />
+                                <input
+                                  type="text"
+                                  maxLength={120}
+                                  placeholder="Order reference (optional)"
+                                  value={orderDrafts[request._id]?.orderReference ?? ''}
+                                  onChange={(event) => setOrderDrafts((prev) => ({
+                                    ...prev,
+                                    [request._id]: {
+                                      ...(prev[request._id] ?? {}),
+                                      orderReference: event.target.value,
+                                    },
+                                  }))}
+                                />
+                                <button
+                                  className="secondary-button"
+                                  type="button"
+                                  disabled={rowBusy
+                                    || !(orderDrafts[request._id]?.vendor ?? '').trim()
+                                    || (orderDrafts[request._id]?.amount ?? '') === ''}
+                                  onClick={() => runAction(request, 'orders', {
+                                    vendor: orderDrafts[request._id]?.vendor ?? '',
+                                    amount: Number(orderDrafts[request._id]?.amount),
+                                    orderReference: orderDrafts[request._id]?.orderReference ?? '',
+                                  })}
+                                >
+                                  Record order
+                                </button>
+                              </div>
+                            )}
+                          {['procurement', 'it_admin', 'super_admin'].includes(role)
+                            && request.status === 'ordered' && (
+                              <button
+                                className="secondary-button"
+                                type="button"
+                                disabled={rowBusy}
+                                onClick={() => runAction(request, 'receipts', { notes: 'Received in inventory' })}
+                              >
+                                Mark received
+                              </button>
+                            )}
                           {['it_admin', 'super_admin'].includes(role)
                             && !isOwner
-                            && request.status === 'approved' && (
+                            && request.status === 'approved'
+                            && (!request.requiresPurchase || Boolean(request.receivedAt)) && (
                               <div className="resource-review-controls">
                                 <label htmlFor={`fulfillment-${request._id}`}>Fulfilment note (optional)</label>
                                 <textarea
@@ -508,6 +630,7 @@ export default function ResourceRequestsPage() {
                             {events[request._id].map((event) => (
                               <li key={event.id}>
                                 <strong>{event.actorName}</strong> · {event.action.replace(/_/g, ' ')}
+                                {event.delegatedFromName && ` on behalf of ${event.delegatedFromName}`}
                                 {event.isOverride && ' (admin override)'}
                                 {event.comment && <span>{event.comment}</span>}
                                 <time>{new Date(event.createdAt).toLocaleString()}</time>
@@ -521,6 +644,7 @@ export default function ResourceRequestsPage() {
                 </div>
               )}
             </section>
+            <InventoryProcurementPanel workspaceId={workspaceId} role={role} />
           </>
         )}
       </div>

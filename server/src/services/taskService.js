@@ -6,13 +6,16 @@ import { LeaveRequest } from '../models/LeaveRequest.js';
 import { Project } from '../models/Project.js';
 import { Task } from '../models/Task.js';
 import { TaskActivity } from '../models/TaskActivity.js';
+import { TaskAssignment } from '../models/TaskAssignment.js';
+import { TaskHandover } from '../models/TaskHandover.js';
 import { User } from '../models/User.js';
 import { parseIfMatch } from '../lib/versionHeader.js';
 
 const canManageTasks = (role) => ['super_admin', 'owner'].includes(role);
 const canAssignTasks = (role) => ['super_admin', 'owner', 'manager'].includes(role);
+const canWorkOnTasks = (role) => ['super_admin', 'owner', 'employee'].includes(role);
 
-async function getAccessibleTask({ workspaceId, taskId, userId, role }) {
+export async function getAccessibleTask({ workspaceId, taskId, userId, role }) {
   if (!mongoose.isValidObjectId(taskId)) {
     throw new ApiError(404, 'TASK_NOT_FOUND', 'Task was not found');
   }
@@ -127,8 +130,8 @@ export async function getTask({ workspaceId, taskId, userId, role }) {
 }
 
 export async function createTask({ workspaceId, userId, role, body }) {
-  if (role === 'manager') {
-    throw new ApiError(403, 'FORBIDDEN', 'Managers can manage the employee hierarchy but cannot create tasks');
+  if (!canWorkOnTasks(role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'Only employees and workspace administrators can create tasks');
   }
   return withTransaction(async (session) => {
     const project = await getProjectForTask({
@@ -153,16 +156,37 @@ export async function createTask({ workspaceId, userId, role, body }) {
       session,
     });
 
+    const now = new Date();
     const [task] = await Task.create(
       [
         {
           ...body,
           workspaceId,
           createdBy: userId,
+          completedAt: body.status === 'completed' ? now : null,
+          completedBy: body.status === 'completed' ? userId : null,
         },
       ],
       { session },
     );
+    if (task.assigneeId) {
+      await TaskAssignment.create(
+        [
+          {
+            workspaceId,
+            taskId: task._id,
+            priorAssigneeId: null,
+            assigneeId: task.assigneeId,
+            assignedBy: userId,
+            reason: 'Initial assignment',
+            taskVersion: task.version,
+            status: 'active',
+            startedAt: now,
+          },
+        ],
+        { session },
+      );
+    }
     await TaskActivity.create(
       [
         {
@@ -178,7 +202,18 @@ export async function createTask({ workspaceId, userId, role, body }) {
   });
 }
 
-async function updateTask({ workspaceId, taskId, userId, role, version, updates, action }) {
+async function updateTask({
+  workspaceId,
+  taskId,
+  userId,
+  role,
+  version,
+  updates,
+  action,
+  assignmentReason = '',
+  requireHandover = false,
+  handoverPayload = null,
+}) {
   return withTransaction(async (session) => {
     const current = await Task.findOne({ _id: taskId, workspaceId }).session(session);
     if (!current) throw new ApiError(404, 'TASK_NOT_FOUND', 'Task was not found');
@@ -215,14 +250,92 @@ async function updateTask({ workspaceId, taskId, userId, role, version, updates,
       await validateAssignee({ workspaceId, assigneeId, project, dueDate, session });
     }
 
+    const assigneeChanged = updates.assigneeId !== undefined
+      && String(updates.assigneeId ?? '') !== String(current.assigneeId ?? '');
+    if (requireHandover && assigneeChanged && assigneeId && !handoverPayload) {
+      throw new ApiError(
+        400,
+        'HANDOVER_REQUIRED',
+        'A handover summary (pendingWork and nextAction) is required for this task transfer',
+      );
+    }
+
+    const now = new Date();
+    const setUpdates = { ...updates };
+    if (updates.status !== undefined && updates.status !== current.status) {
+      if (updates.status === 'completed') {
+        setUpdates.completedAt = now;
+        setUpdates.completedBy = userId;
+      } else if (current.status === 'completed') {
+        setUpdates.completedAt = null;
+        setUpdates.completedBy = null;
+      }
+    }
+
     const updated = await Task.findOneAndUpdate(
       { _id: taskId, workspaceId, version },
-      { $set: updates, $inc: { version: 1 } },
+      { $set: setUpdates, $inc: { version: 1 } },
       { returnDocument: 'after', runValidators: true, session },
     );
     if (!updated) {
       throw new ApiError(409, 'TASK_VERSION_CONFLICT', 'Task has changed; reload before saving');
     }
+
+    if (assigneeChanged) {
+      await TaskAssignment.updateMany(
+        { workspaceId, taskId, status: 'active' },
+        { $set: { status: 'ended', endedAt: now } },
+        { session },
+      );
+
+      let createdHandover = null;
+      if (handoverPayload && assigneeId) {
+        const [handover] = await TaskHandover.create(
+          [
+            {
+              workspaceId,
+              taskId,
+              fromUserId: current.assigneeId ?? null,
+              toUserId: assigneeId,
+              createdBy: userId,
+              reason: handoverPayload.reason || assignmentReason || '',
+              completedWork: handoverPayload.completedWork ?? '',
+              pendingWork: handoverPayload.pendingWork,
+              blockers: handoverPayload.blockers ?? '',
+              nextAction: handoverPayload.nextAction,
+              riskLevel: handoverPayload.riskLevel ?? 'standard',
+              status: 'pending',
+            },
+          ],
+          { session },
+        );
+        createdHandover = handover;
+      }
+
+      const [assignment] = await TaskAssignment.create(
+        [
+          {
+            workspaceId,
+            taskId,
+            priorAssigneeId: current.assigneeId ?? null,
+            assigneeId: assigneeId ?? null,
+            assignedBy: userId,
+            reason: assignmentReason || (assigneeId ? 'Task reassigned' : 'Task unassigned'),
+            taskVersion: updated.version,
+            status: assigneeId ? 'active' : 'ended',
+            startedAt: now,
+            endedAt: assigneeId ? null : now,
+            handoverId: createdHandover?._id ?? null,
+          },
+        ],
+        { session },
+      );
+      if (createdHandover) {
+        createdHandover.assignmentId = assignment._id;
+        await createdHandover.save({ session });
+      }
+    }
+
     await TaskActivity.create(
       [
         {
@@ -240,12 +353,12 @@ async function updateTask({ workspaceId, taskId, userId, role, version, updates,
 }
 
 export async function updateTaskFields({ workspaceId, taskId, userId, role, ifMatch, body }) {
-  if (role === 'manager') {
-    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot edit task details');
+  if (!canWorkOnTasks(role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'This workspace role cannot edit task details');
   }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (!canManageTasks(role) && !current.createdBy.equals(userId)) {
-    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a manager can edit task details');
+    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a workspace administrator can edit task details');
   }
   if (
     !canManageTasks(role) &&
@@ -267,8 +380,8 @@ export async function updateTaskFields({ workspaceId, taskId, userId, role, ifMa
 }
 
 export async function updateTaskStatus({ workspaceId, taskId, userId, role, ifMatch, status }) {
-  if (role === 'manager') {
-    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot update task status');
+  if (!canWorkOnTasks(role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'This workspace role cannot update task status');
   }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (
@@ -276,7 +389,7 @@ export async function updateTaskStatus({ workspaceId, taskId, userId, role, ifMa
     !current.createdBy.equals(userId) &&
     !current.assigneeId?.equals(userId)
   ) {
-    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator, assignee, or a manager can change status');
+    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator, assignee, or a workspace administrator can change status');
   }
   return updateTask({
     workspaceId,
@@ -289,7 +402,17 @@ export async function updateTaskStatus({ workspaceId, taskId, userId, role, ifMa
   });
 }
 
-export async function updateTaskAssignee({ workspaceId, taskId, userId, role, ifMatch, assigneeId }) {
+export async function updateTaskAssignee({
+  workspaceId,
+  taskId,
+  userId,
+  role,
+  ifMatch,
+  assigneeId,
+  reason = '',
+  requireHandover = false,
+  handover = null,
+}) {
   if (!canAssignTasks(role)) {
     throw new ApiError(403, 'FORBIDDEN', 'Only an authorized manager or workspace administrator can reassign tasks');
   }
@@ -302,27 +425,36 @@ export async function updateTaskAssignee({ workspaceId, taskId, userId, role, if
     version: parseIfMatch(ifMatch, 'task', taskId),
     updates: { assigneeId },
     action: 'task.assignee_changed',
+    assignmentReason: reason,
+    requireHandover,
+    handoverPayload: handover,
   });
 }
 
 export async function archiveTask({ workspaceId, taskId, userId, role, ifMatch }) {
-  if (role === 'manager') {
-    throw new ApiError(403, 'FORBIDDEN', 'Managers cannot archive tasks');
+  if (!canWorkOnTasks(role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'This workspace role cannot archive tasks');
   }
   const current = await getAccessibleTask({ workspaceId, taskId, userId, role });
   if (!canManageTasks(role) && !current.createdBy.equals(userId)) {
-    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a manager can archive this task');
+    throw new ApiError(403, 'FORBIDDEN', 'Only the task creator or a workspace administrator can archive this task');
   }
   const version = parseIfMatch(ifMatch, 'task', taskId);
   return withTransaction(async (session) => {
+    const now = new Date();
     const task = await Task.findOneAndUpdate(
       { _id: taskId, workspaceId, version },
-      { $set: { archivedAt: new Date() }, $inc: { version: 1 } },
+      { $set: { archivedAt: now }, $inc: { version: 1 } },
       { returnDocument: 'after', session },
     );
     if (!task) {
       throw new ApiError(409, 'TASK_VERSION_CONFLICT', 'Task has changed; reload before saving');
     }
+    await TaskAssignment.updateMany(
+      { workspaceId, taskId, status: 'active' },
+      { $set: { status: 'ended', endedAt: now } },
+      { session },
+    );
     await TaskActivity.create(
       [{ workspaceId, taskId, actorId: userId, action: 'task.archived' }],
       { session },

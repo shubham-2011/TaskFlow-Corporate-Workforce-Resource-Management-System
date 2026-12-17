@@ -7,7 +7,7 @@
 - Enforce authorization in application queries; an ObjectId is not authorization.
 - Enforce email and membership uniqueness with MongoDB unique indexes. The registration availability check uses a server-side encoded Bloom filter to skip database reads for definite negatives; possible matches are confirmed exactly, and the unique index remains authoritative.
 - Keep activity append-only from the application API.
-- Avoid premature collections/features in the MVP; comments, notifications, and idempotency can be deferred.
+- Keep comments deferred; workflow notifications, outbox delivery, approval delegation, and idempotency records are implemented with bounded scope and retention.
 - Use one database with logical collection/module boundaries; do not shard or create a database per module for the assessment.
 - Treat `workspaceId` as the logical tenant boundary on all workspace-owned data and scope every query by the authorized workspace.
 
@@ -90,9 +90,29 @@ Indexes: unique `{ workspaceId: 1, email: 1 }` for pending invitations; unique `
 
 ### resource requests and request events
 
-`resourceRequests` stores workspace/requester IDs, an immutable manager snapshot, category, bounded description, quantity, business justification, optional needed-by/project/task references, workflow status, optional `resumeStage`, timestamps, and an integer version used for ETags. Index workspace + requester/status, workspace + manager/status, and workspace + status.
+`resourceRequests` stores workspace/requester IDs, an immutable manager snapshot, category, bounded description, quantity, business justification, optional needed-by/project/task references, optional purchase requirement/estimated cost, workflow status, optional `resumeStage`, order/receipt references and timestamps, and an integer version used for ETags. Index workspace + requester/status, workspace + manager/status, and workspace + status.
 
-`resourceRequestEvents` is append-only from the API and records workspace/request IDs, actor and role, action, stage, optional comment, and whether a Super Admin override was used. Never store credentials or API keys in request text or event comments.
+`resourceRequestEvents` is append-only from the API and records workspace/request IDs, actor and role, action (including order and receipt), stage, optional comment, and whether a Super Admin override was used. Never store credentials or API keys in request text or event comments.
+
+### Inventory and procurement
+
+- `assets`: workspace-scoped asset tag, serial, name/category, availability state, assigned user, version, and creator. Unique workspace + asset tag and (when present) workspace + serial number.
+- `assetAssignments`: append-only assignment periods with assignee, actor, optional request link, assignment/return times, condition, and notes. A partial unique index permits only one active assignment per asset.
+- `assetMaintenanceEvents`: immutable workspace/asset/actor, from/to state, bounded note, and timestamp. Index by workspace, asset, and descending creation time.
+- `softwareLicences`: workspace-scoped vendor/name, total/available seats, renewal date, and version.
+- `licenceAssignments`: append-only assignment/revocation periods. A partial unique index prevents duplicate active seats for the same licence/user.
+- `purchaseOrders`: workspace/request, vendor, amount, optional order reference, order/receipt actors and timestamps, and status. Receipt updates the order and resource request in one MongoDB transaction.
+
+Asset and licence allocation use conditional updates within transactions; the availability counter/state and assignment record cannot be committed separately. Inventory and procurement are manual workflows and do not store payment credentials or call external providers.
+
+### Workflow reliability
+
+- `approvalDelegations`: workspace, original approver, eligible delegate, scope (`leave` or `resource_manager`), start/end, revocation actor/time, and use count/last-use time. Index both approver/scope/date and delegate/scope/date. Delegation records are retained for audit; active access is checked against current role, membership, user state, and time.
+- `notificationOutbox`: workspace/recipient, source event ID, safe notification type/text/resource reference, retry status/count, availability/lease/delivery timestamps, and a bounded error code. Unique `{workspaceId, sourceEventId, recipientId}` prevents duplicate queue entries.
+- `notifications`: recipient-scoped in-app notification with the unique outbox ID, generic text, resource reference, read timestamp, and creation time. Unique `{outboxId}` makes worker retries repeat-safe.
+- `idempotencyRecords`: workspace, actor, route scope, key, SHA-256 request hash, cached response/status/headers, and `expiresAt`. Unique `{workspaceId, actorId, scope, key}` and a 24-hour TTL index; application code checks expiry because TTL cleanup is asynchronous.
+
+Outbox entries are committed with resource/leave workflow events. The worker creates the in-app notification and marks the outbox delivered in a transaction. Idempotency response snapshots are actor/workspace scoped and short-lived; they are not an authorization source.
 
 ### projects
 
@@ -177,19 +197,11 @@ Example:
 }
 ```
 
-## Deferred collections
+## Additional collections
 
 ### comments
 
 Fields: `_id`, `workspaceId`, `taskId`, `authorId`, `body` (bounded, plain text), timestamps, optional `editedAt`. Index `{ workspaceId: 1, taskId: 1, createdAt: 1 }`. Defer unless collaboration needs comments in the MVP.
-
-### notifications
-
-Fields: `_id`, `recipientId`, `workspaceId`, `type`, `resourceId`, `readAt`, `createdAt`. Index `{ recipientId: 1, readAt: 1, createdAt: -1 }`. Defer delivery and preferences.
-
-### idempotency_records
-
-Fields: `_id`, `actorId`, `scope`, `key`, `requestHash`, `status`, `responseStatus`, `responseBody`, timestamps, `expiresAt`. Unique `{ actorId: 1, scope: 1, key: 1 }`; TTL index on `expiresAt` (TTL cleanup is asynchronous). Keep key lifetime and response size bounded. Defer until core requirements pass.
 
 ### performance_feedback
 

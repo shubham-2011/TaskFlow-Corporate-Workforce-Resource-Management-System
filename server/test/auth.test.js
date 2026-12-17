@@ -481,6 +481,68 @@ describe('workspace role authorization', () => {
     assert.equal(response.body.error.code, 'ASSIGNEE_ROLE_REQUIRED');
   });
 
+  it('denies task mutations to resource-only workspace roles', async () => {
+    const admin = request.agent(app);
+    const adminCsrf = await csrfToken(admin);
+    const registration = await register(admin, adminCsrf, {
+      name: 'Resource Workflow Admin',
+      email: 'resource-workflow-admin@example.com',
+    }).expect(201);
+    const workspaceId = registration.body.data.workspace.id;
+
+    for (const role of ['it_admin', 'procurement', 'finance']) {
+      const member = request.agent(app);
+      const memberCsrf = await csrfToken(member);
+      const memberRegistration = await register(member, memberCsrf, {
+        name: `${role} Member`,
+        email: `${role}-member@example.com`,
+      }).expect(201);
+      const memberId = memberRegistration.body.data.user.id;
+
+      await protectedPost(
+        admin,
+        `/api/v1/workspaces/${workspaceId}/members`,
+        adminCsrf,
+        { email: `${role}-member@example.com`, role },
+      ).expect(201);
+
+      const task = await protectedPost(
+        admin,
+        `/api/v1/workspaces/${workspaceId}/tasks`,
+        adminCsrf,
+        { title: `Task assigned to ${role}`, assigneeId: memberId },
+      ).expect(201);
+      const taskUrl = `/api/v1/workspaces/${workspaceId}/tasks/${task.body.data._id}`;
+
+      await protectedPost(
+        member,
+        `/api/v1/workspaces/${workspaceId}/tasks`,
+        memberCsrf,
+        { title: `${role} cannot create tasks` },
+      ).expect(403);
+      await member
+        .patch(`${taskUrl}/status`)
+        .set('Origin', origin)
+        .set('X-CSRF-Token', memberCsrf)
+        .set('If-Match', task.headers.etag)
+        .send({ status: 'in_progress' })
+        .expect(403);
+      await member
+        .patch(taskUrl)
+        .set('Origin', origin)
+        .set('X-CSRF-Token', memberCsrf)
+        .set('If-Match', task.headers.etag)
+        .send({ title: `${role} cannot edit tasks` })
+        .expect(403);
+      await member
+        .delete(taskUrl)
+        .set('Origin', origin)
+        .set('X-CSRF-Token', memberCsrf)
+        .set('If-Match', task.headers.etag)
+        .expect(403);
+    }
+  });
+
   it('allows a super admin to add a member and denies that action to an employee', async () => {
     const admin = request.agent(app);
     const adminCsrf = await csrfToken(admin);
@@ -741,6 +803,20 @@ describe('project and task API', () => {
     const workspaceId = registration.body.data.workspace.id;
     const userId = registration.body.data.user.id;
 
+    const teammate = request.agent(app);
+    const teammateCsrf = await csrfToken(teammate);
+    const teammateRegistration = await register(teammate, teammateCsrf, {
+      name: 'Project Teammate',
+      email: 'project-teammate@example.com',
+    }).expect(201);
+    const teammateId = teammateRegistration.body.data.user.id;
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      csrf,
+      { email: 'project-teammate@example.com', role: 'employee' },
+    ).expect(201);
+
     const projectResponse = await protectedPost(
       owner,
       `/api/v1/workspaces/${workspaceId}/projects`,
@@ -769,9 +845,10 @@ describe('project and task API', () => {
       .set('Origin', origin)
       .set('X-CSRF-Token', csrf)
       .set('If-Match', projectResponse.headers.etag)
-      .send({ name: 'Release plan' })
+      .send({ name: 'Release plan', memberIds: [userId, teammateId] })
       .expect(200);
     assert.equal(updatedProject.headers.etag, `"project-${projectId}-v1"`);
+    assert.deepEqual(updatedProject.body.data.memberIds.map(String), [userId, teammateId]);
 
     const staleProject = await owner
       .patch(`/api/v1/workspaces/${workspaceId}/projects/${projectId}`)
@@ -791,6 +868,15 @@ describe('project and task API', () => {
       .expect(200);
     assert.equal(updatedTask.headers.etag, `"task-${taskId}-v1"`);
     assert.equal(updatedTask.body.data.status, 'in_progress');
+
+    const reassignedTask = await owner
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/assignee`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', csrf)
+      .set('If-Match', updatedTask.headers.etag)
+      .send({ assigneeId: teammateId })
+      .expect(200);
+    assert.equal(reassignedTask.body.data.assigneeId, teammateId);
 
     const dashboard = await owner
       .get(`/api/v1/workspaces/${workspaceId}/dashboard/summary`)
@@ -819,7 +905,7 @@ describe('project and task API', () => {
       .expect(200);
     assert.deepEqual(
       activity.body.data.map((event) => event.action),
-      ['task.status_changed', 'task.created'],
+      ['task.assignee_changed', 'task.status_changed', 'task.created'],
     );
     assert.ok(activity.body.data.every((event) => event.actorId === userId));
   });
@@ -1049,6 +1135,13 @@ describe('resource request workflow', () => {
       businessJustification: 'Required to complete assigned work',
     }).expect(400);
 
+    await protectedPost(employee, basePath, employeeCsrf, {
+      category: 'payment_gateway',
+      description: 'Unsupported example category',
+      quantity: 1,
+      businessJustification: 'This category is not part of the resource workflow',
+    }).expect(400);
+
     const created = await protectedPost(employee, basePath, employeeCsrf, {
       category: 'software',
       description: 'Code editor licence',
@@ -1128,6 +1221,102 @@ describe('resource request workflow', () => {
       'approved',
       'fulfilled',
     ]);
+  });
+
+  it('only lets employees relate requests to tasks they created or are assigned', async () => {
+    const owner = request.agent(app);
+    const ownerCsrf = await csrfToken(owner);
+    const ownerRegistration = await register(owner, ownerCsrf, {
+      name: 'Resource Link Owner',
+      email: 'resource-link-owner@example.com',
+    }).expect(201);
+    const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const employee = request.agent(app);
+    const employeeCsrf = await csrfToken(employee);
+    const employeeRegistration = await register(employee, employeeCsrf, {
+      name: 'Resource Link Employee',
+      email: 'resource-link-employee@example.com',
+    }).expect(201);
+    const employeeId = employeeRegistration.body.data.user.id;
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'resource-link-employee@example.com', role: 'employee', managerId: ownerId },
+    ).expect(201);
+
+    const teammate = request.agent(app);
+    const teammateCsrf = await csrfToken(teammate);
+    const teammateRegistration = await register(teammate, teammateCsrf, {
+      name: 'Other Task Assignee',
+      email: 'resource-link-teammate@example.com',
+    }).expect(201);
+    const teammateId = teammateRegistration.body.data.user.id;
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'resource-link-teammate@example.com', role: 'employee', managerId: ownerId },
+    ).expect(201);
+
+    const project = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      ownerCsrf,
+      { name: 'Login access project', memberIds: [employeeId, teammateId] },
+    ).expect(201);
+    const taskForTeammate = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      {
+        projectId: project.body.data._id,
+        title: 'Login authentication',
+        assigneeId: teammateId,
+      },
+    ).expect(201);
+    const taskForEmployee = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      {
+        projectId: project.body.data._id,
+        title: 'Employee login access',
+        assigneeId: employeeId,
+      },
+    ).expect(201);
+
+    const tasks = await employee.get(`/api/v1/workspaces/${workspaceId}/tasks`).expect(200);
+    assert.ok(tasks.body.data.some((task) => task._id === taskForTeammate.body.data._id));
+    const basePath = `/api/v1/workspaces/${workspaceId}/resource-requests`;
+    const requestBody = {
+      category: 'access',
+      description: 'Development login access',
+      quantity: 1,
+      businessJustification: 'Required to complete assigned development work.',
+    };
+    const forbiddenCreate = await protectedPost(employee, basePath, employeeCsrf, {
+      ...requestBody,
+      projectId: project.body.data._id,
+      taskId: taskForTeammate.body.data._id,
+    }).expect(404);
+    assert.equal(forbiddenCreate.body.error.code, 'TASK_NOT_FOUND');
+
+    const created = await protectedPost(employee, basePath, employeeCsrf, {
+      ...requestBody,
+      projectId: project.body.data._id,
+      taskId: taskForEmployee.body.data._id,
+    }).expect(201);
+    const forbiddenUpdate = await employee
+      .patch(`${basePath}/${created.body.data._id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .set('If-Match', created.headers.etag)
+      .send({ taskId: taskForTeammate.body.data._id })
+      .expect(404);
+    assert.equal(forbiddenUpdate.body.error.code, 'TASK_NOT_FOUND');
   });
 
 });
@@ -1289,6 +1478,200 @@ describe('employee leave workflow', () => {
       'submitted',
       'approved',
     ]);
+  });
+
+  it('recommends available project members by explainable workload without assigning automatically', async () => {
+    const owner = request.agent(app);
+    const ownerCsrf = await csrfToken(owner);
+    const ownerRegistration = await register(owner, ownerCsrf, {
+      name: 'Cover Owner',
+      email: 'cover-owner@example.com',
+    }).expect(201);
+    const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    await register(manager, managerCsrf, {
+      name: 'Cover Manager',
+      email: 'cover-manager@example.com',
+    }).expect(201);
+    const managerMember = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'cover-manager@example.com', role: 'manager', managerId: ownerId },
+    ).expect(201);
+    const managerId = managerMember.body.data.membership.userId;
+
+    async function addEmployee(name, email, assignedManagerId) {
+      const agent = request.agent(app);
+      const csrf = await csrfToken(agent);
+      const registration = await register(agent, csrf, { name, email }).expect(201);
+      await protectedPost(
+        owner,
+        `/api/v1/workspaces/${workspaceId}/members`,
+        ownerCsrf,
+        { email, role: 'employee', managerId: assignedManagerId },
+      ).expect(201);
+      return { agent, csrf, id: registration.body.data.user.id };
+    }
+
+    const requester = await addEmployee('Cover Requester', 'cover-requester@example.com', managerId);
+    const lightCandidate = await addEmployee('Light Workload', 'cover-light@example.com', managerId);
+    const busyCandidate = await addEmployee('Busy Workload', 'cover-busy@example.com', managerId);
+    const unavailableCandidate = await addEmployee('On Leave', 'cover-away@example.com', managerId);
+    const pendingCandidate = await addEmployee('Pending Leave', 'cover-pending@example.com', managerId);
+    const outsideCandidate = await addEmployee('Outside Team', 'cover-outside@example.com', ownerId);
+
+    const dayOffset = (offset) => {
+      const date = new Date();
+      date.setUTCHours(0, 0, 0, 0);
+      date.setUTCDate(date.getUTCDate() + offset);
+      return date.toISOString().slice(0, 10);
+    };
+    const leaveStart = dayOffset(1);
+    const leaveEnd = dayOffset(3);
+    const project = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      ownerCsrf,
+      {
+        name: 'Cover recommendations',
+        memberIds: [
+          requester.id,
+          lightCandidate.id,
+          busyCandidate.id,
+          unavailableCandidate.id,
+          pendingCandidate.id,
+          outsideCandidate.id,
+        ],
+      },
+    ).expect(201);
+    const isolatedProject = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      ownerCsrf,
+      { name: 'No eligible cover', memberIds: [requester.id] },
+    ).expect(201);
+    const mainTask = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      {
+        projectId: project.body.data._id,
+        title: 'Task needing cover',
+        assigneeId: requester.id,
+        dueDate: dayOffset(2),
+      },
+    ).expect(201);
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      {
+        projectId: isolatedProject.body.data._id,
+        title: 'Task with no candidate',
+        assigneeId: requester.id,
+        dueDate: dayOffset(2),
+      },
+    ).expect(201);
+
+    await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/tasks`,
+      ownerCsrf,
+      { title: 'Light workload', assigneeId: lightCandidate.id, dueDate: dayOffset(20) },
+    ).expect(201);
+    for (const [title, dueDate] of [
+      ['Overdue workload', dayOffset(-2)],
+      ['Due soon workload', dayOffset(2)],
+      ['Undated workload', null],
+    ]) {
+      await protectedPost(
+        owner,
+        `/api/v1/workspaces/${workspaceId}/tasks`,
+        ownerCsrf,
+        { title, assigneeId: busyCandidate.id, dueDate },
+      ).expect(201);
+    }
+
+    const candidateLeave = await protectedPost(
+      unavailableCandidate.agent,
+      `/api/v1/workspaces/${workspaceId}/leave-requests`,
+      unavailableCandidate.csrf,
+      { leaveType: 'annual', startDate: leaveStart, endDate: leaveEnd },
+    ).expect(201);
+    const candidatePending = await unavailableCandidate.agent
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${candidateLeave.body.data._id}/submit`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', unavailableCandidate.csrf)
+      .set('If-Match', candidateLeave.headers.etag)
+      .expect(200);
+    await manager
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${candidateLeave.body.data._id}/approve`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', candidatePending.headers.etag)
+      .send({})
+      .expect(200);
+
+    const pendingCandidateLeave = await protectedPost(
+      pendingCandidate.agent,
+      `/api/v1/workspaces/${workspaceId}/leave-requests`,
+      pendingCandidate.csrf,
+      { leaveType: 'annual', startDate: leaveStart, endDate: leaveEnd },
+    ).expect(201);
+    await pendingCandidate.agent
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${pendingCandidateLeave.body.data._id}/submit`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', pendingCandidate.csrf)
+      .set('If-Match', pendingCandidateLeave.headers.etag)
+      .expect(200);
+
+    const leaveDraft = await protectedPost(
+      requester.agent,
+      `/api/v1/workspaces/${workspaceId}/leave-requests`,
+      requester.csrf,
+      { leaveType: 'annual', startDate: leaveStart, endDate: leaveEnd },
+    ).expect(201);
+    const pending = await requester.agent
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${leaveDraft.body.data._id}/submit`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', requester.csrf)
+      .set('If-Match', leaveDraft.headers.etag)
+      .expect(200);
+    assert.equal(pending.body.data.approverId, managerId);
+
+    const impact = await manager
+      .get(`/api/v1/workspaces/${workspaceId}/leave-requests/${leaveDraft.body.data._id}/impact`)
+      .expect(200);
+    const coveredTask = impact.body.data.tasks.find((task) => task._id === mainTask.body.data._id);
+    const light = coveredTask.eligibleCandidates.find((candidate) => candidate.userId === lightCandidate.id);
+    const busy = coveredTask.eligibleCandidates.find((candidate) => candidate.userId === busyCandidate.id);
+    const pendingRecommendation = coveredTask.eligibleCandidates.find(
+      (candidate) => candidate.userId === pendingCandidate.id,
+    );
+    assert.deepEqual(
+      coveredTask.eligibleCandidates.map((candidate) => candidate.userId).sort(),
+      [lightCandidate.id, busyCandidate.id, pendingCandidate.id].sort(),
+    );
+    assert.deepEqual(
+      coveredTask.eligibleCandidates.map((candidate) => candidate.userId),
+      [pendingCandidate.id, lightCandidate.id, busyCandidate.id],
+    );
+    assert.equal(pendingRecommendation.recommendationFit, 100);
+    assert.equal(light.recommendationFit, 95);
+    assert.equal(light.openTasks, 1);
+    assert.equal(busy.recommendationFit, 70);
+    assert.equal(busy.overdueTasks, 1);
+    assert.equal(busy.dueSoonTasks, 1);
+    const noCoverTask = impact.body.data.tasks.find((task) => (
+      task.projectId === isolatedProject.body.data._id
+    ));
+    assert.deepEqual(noCoverTask.eligibleCandidates, []);
+    assert.equal(coveredTask.assigneeId, requester.id);
+    assert.equal(coveredTask.version, 0);
   });
 
   it('allows a Super Admin to review and decide another employee pending leave as an audited override', async () => {
@@ -1497,6 +1880,28 @@ describe('employee leave workflow', () => {
       .expect(200);
     assert.equal(assignedToReport.body.data.assigneeId, reportId);
 
+    const reportTasks = await report
+      .get(`/api/v1/workspaces/${workspaceId}/tasks`)
+      .expect(200);
+    assert.ok(reportTasks.body.data.some((task) => (
+      task._id === taskId && task.assigneeId === reportId
+    )));
+    await manager
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/status`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', managerCsrf)
+      .set('If-Match', assignedToReport.headers.etag)
+      .send({ status: 'in_progress' })
+      .expect(403);
+    const reportStartedTask = await report
+      .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/status`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', reportCsrf)
+      .set('If-Match', assignedToReport.headers.etag)
+      .send({ status: 'in_progress' })
+      .expect(200);
+    assert.equal(reportStartedTask.body.data.status, 'in_progress');
+
     await protectedPost(
       manager,
       `/api/v1/workspaces/${workspaceId}/members/${reportId}/feedback`,
@@ -1515,7 +1920,7 @@ describe('employee leave workflow', () => {
       .patch(`/api/v1/workspaces/${workspaceId}/tasks/${taskId}/assignee`)
       .set('Origin', origin)
       .set('X-CSRF-Token', ownerCsrf)
-      .set('If-Match', assignedToReport.headers.etag)
+      .set('If-Match', reportStartedTask.headers.etag)
       .send({ assigneeId: null })
       .expect(200);
     assert.equal(takenBack.body.data.assigneeId, null);
@@ -1532,6 +1937,147 @@ describe('employee leave workflow', () => {
       .send({ assigneeId: unrelatedId })
       .expect(403);
     assert.equal(rejectedAssignment.body.error.code, 'FORBIDDEN');
+  });
+
+  it('lists privacy-safe at-risk tasks using UTC due dates and visible leave requests', async () => {
+    const owner = request.agent(app);
+    const ownerCsrf = await csrfToken(owner);
+    const ownerRegistration = await register(owner, ownerCsrf, {
+      name: 'Risk Queue Owner',
+      email: 'risk-queue-owner@example.com',
+    }).expect(201);
+    const workspaceId = ownerRegistration.body.data.workspace.id;
+    const ownerId = ownerRegistration.body.data.user.id;
+
+    const manager = request.agent(app);
+    const managerCsrf = await csrfToken(manager);
+    await register(manager, managerCsrf, {
+      name: 'Risk Queue Manager',
+      email: 'risk-queue-manager@example.com',
+    }).expect(201);
+    const managerMember = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      ownerCsrf,
+      { email: 'risk-queue-manager@example.com', role: 'manager', managerId: ownerId },
+    ).expect(201);
+    const managerId = managerMember.body.data.membership.userId;
+
+    const employee = request.agent(app);
+    const employeeCsrf = await csrfToken(employee);
+    const employeeRegistration = await register(employee, employeeCsrf, {
+      name: 'Risk Queue Employee',
+      email: 'risk-queue-employee@example.com',
+    }).expect(201);
+    const employeeId = employeeRegistration.body.data.user.id;
+    await protectedPost(
+      manager,
+      `/api/v1/workspaces/${workspaceId}/members`,
+      managerCsrf,
+      { email: 'risk-queue-employee@example.com', role: 'employee' },
+    ).expect(201);
+
+    const utcDate = (offset) => {
+      const now = new Date();
+      return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offset));
+    };
+    const dateOnly = (date) => date.toISOString().slice(0, 10);
+    const projectResponse = await protectedPost(
+      owner,
+      `/api/v1/workspaces/${workspaceId}/projects`,
+      ownerCsrf,
+      {
+        name: 'Risk queue project',
+        managerId,
+        memberIds: [employeeId],
+      },
+    ).expect(201);
+    const projectId = projectResponse.body.data._id;
+
+    const leaveStart = utcDate(1);
+    const leaveEnd = utcDate(4);
+    const leaveResponse = await protectedPost(
+      employee,
+      `/api/v1/workspaces/${workspaceId}/leave-requests`,
+      employeeCsrf,
+      {
+        leaveType: 'annual',
+        startDate: dateOnly(leaveStart),
+        endDate: dateOnly(leaveEnd),
+        reason: 'Private leave reason must not be exposed',
+      },
+    ).expect(201);
+    await employee
+      .post(`/api/v1/workspaces/${workspaceId}/leave-requests/${leaveResponse.body.data._id}/submit`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', employeeCsrf)
+      .set('If-Match', leaveResponse.headers.etag)
+      .expect(200);
+
+    async function createTask(title, offset, status = 'todo') {
+      return protectedPost(
+        owner,
+        `/api/v1/workspaces/${workspaceId}/tasks`,
+        ownerCsrf,
+        {
+          projectId,
+          title,
+          status,
+          assigneeId: employeeId,
+          dueDate: utcDate(offset),
+        },
+      ).expect(201);
+    }
+
+    await createTask('Overdue work', -1);
+    await createTask('Leave overlap work', 2);
+    await createTask('Completed work', -1, 'completed');
+    const archivedTask = await createTask('Archived work', -2);
+    await owner
+      .delete(`/api/v1/workspaces/${workspaceId}/tasks/${archivedTask.body.data._id}`)
+      .set('Origin', origin)
+      .set('X-CSRF-Token', ownerCsrf)
+      .set('If-Match', archivedTask.headers.etag)
+      .expect(204);
+
+    const allRisks = await owner
+      .get(`/api/v1/workspaces/${workspaceId}/at-risk?limit=100`)
+      .expect(200);
+    assert.equal(allRisks.body.pagination.total, 2);
+    const overdueTask = allRisks.body.data.find((task) => task.title === 'Overdue work');
+    const leaveTask = allRisks.body.data.find((task) => task.title === 'Leave overlap work');
+    assert.deepEqual(overdueTask.riskReasons, ['overdue']);
+    assert.ok(leaveTask.riskReasons.includes('due_soon'));
+    assert.ok(leaveTask.riskReasons.includes('pending_leave_overlap'));
+    assert.equal(leaveTask.assigneeName, 'Risk Queue Employee');
+    assert.equal(leaveTask.projectName, 'Risk queue project');
+    assert.equal(JSON.stringify(allRisks.body).includes('Private leave reason'), false);
+
+    const leaveOnly = await manager
+      .get(`/api/v1/workspaces/${workspaceId}/at-risk?riskType=leave_overlap`)
+      .expect(200);
+    assert.deepEqual(
+      leaveOnly.body.data.map((task) => task.title),
+      ['Leave overlap work'],
+    );
+    const dueSoon = await employee
+      .get(`/api/v1/workspaces/${workspaceId}/at-risk?riskType=due_soon`)
+      .expect(200);
+    assert.deepEqual(
+      dueSoon.body.data.map((task) => task.title),
+      ['Leave overlap work'],
+    );
+
+    const noWorkspace = request.agent(app);
+    const noWorkspaceCsrf = await csrfToken(noWorkspace);
+    await register(noWorkspace, noWorkspaceCsrf, {
+      name: 'No Workspace User',
+      email: 'risk-queue-outsider@example.com',
+    }).expect(201);
+    const denied = await noWorkspace
+      .get(`/api/v1/workspaces/${workspaceId}/at-risk`)
+      .expect(404);
+    assert.equal(denied.body.error.code, 'WORKSPACE_NOT_FOUND');
   });
 
   it('adds role-scoped feedback, employee responses, and an audited average rating', async () => {

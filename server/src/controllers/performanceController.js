@@ -1,8 +1,23 @@
 import {
   createMemberFeedback,
+  getPerformanceIndicators,
   listMemberFeedback,
   respondToFeedback,
 } from '../services/performanceService.js';
+
+export async function getPerformanceIndicatorsController(req, res, next) {
+  try {
+    const result = await getPerformanceIndicators({
+      workspaceId: req.params.workspaceId,
+      actorId: req.auth.userId,
+      role: req.membership.role,
+      query: req.validatedQuery,
+    });
+    return res.json(result);
+  } catch (error) {
+    return next(error);
+  }
+}
 
 export async function listMemberFeedbackController(req, res, next) {
   try {

@@ -39,6 +39,22 @@ export const createFeedbackSchema = z.object({
   reason: z.string().trim().min(10).max(500).optional(),
 });
 
+export const performanceQuerySchema = z
+  .object({
+    from: dateOnly.optional(),
+    to: dateOnly.optional(),
+    memberId: objectId.optional(),
+  })
+  .refine(({ from, to }) => {
+    if (!from || !to) return true;
+    const start = Date.parse(`${from}T00:00:00.000Z`);
+    const end = Date.parse(`${to}T00:00:00.000Z`);
+    return Number.isFinite(start) && Number.isFinite(end) && start <= end
+      && end - start <= 365 * 24 * 60 * 60 * 1000;
+  }, {
+    message: 'Date range must be valid, ordered, and no longer than 365 days',
+  });
+
 export const feedbackResponseSchema = z.object({
   message: z.string().trim().min(1).max(1000),
 });

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import CapacityPlanningPanel from '../components/CapacityPlanningPanel';
+import PerformanceIndicatorsSection from '../components/PerformanceIndicatorsSection';
+import TaskHistoryHandoverPanel from '../components/TaskHistoryHandoverPanel';
 import { api } from '../services/api';
 
 const taskStatuses = [
@@ -56,13 +59,17 @@ function taskEtag(task) {
   return `"task-${task._id}-v${task.version}"`;
 }
 
-async function loadProjectTasks(workspaceId, projectId) {
+function projectEtag(project) {
+  return `"project-${project._id}-v${project.version}"`;
+}
+
+async function loadProjectTasks(workspaceId, projectId, filters = {}) {
   const path = `/workspaces/${workspaceId}/projects/${projectId}/tasks`;
-  const firstPage = await api.get(path, { params: { page: 1, limit: 100 } });
+  const firstPage = await api.get(path, { params: { ...filters, page: 1, limit: 100 } });
   const remainingPages = firstPage.data.pagination.totalPages - 1;
   const pages = await Promise.all(
     Array.from({ length: remainingPages }, (_, index) => (
-      api.get(path, { params: { page: index + 2, limit: 100 } })
+      api.get(path, { params: { ...filters, page: index + 2, limit: 100 } })
     )),
   );
   return [
@@ -89,6 +96,166 @@ function StatCard({ label, value, tone = 'default' }) {
       <span>{label}</span>
       <strong>{value ?? '—'}</strong>
     </article>
+  );
+}
+
+function AtRiskQueue({ workspaceId, projects }) {
+  const [riskType, setRiskType] = useState('');
+  const [projectId, setProjectId] = useState('');
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const [loadingRisks, setLoadingRisks] = useState(true);
+
+  useEffect(() => {
+    if (!workspaceId) {
+      setResult(null);
+      setLoadingRisks(false);
+      return undefined;
+    }
+    let active = true;
+    setLoadingRisks(true);
+    setError('');
+    api.get(`/workspaces/${workspaceId}/at-risk`, {
+      params: {
+        ...(riskType ? { riskType } : {}),
+        ...(projectId ? { projectId } : {}),
+        page,
+        limit: 20,
+      },
+    })
+      .then(({ data }) => {
+        if (active) setResult(data);
+      })
+      .catch((requestError) => {
+        if (active) {
+          setResult(null);
+          setError(requestMessage(requestError));
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingRisks(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspaceId, riskType, projectId, page]);
+
+  function updateRiskType(value) {
+    setPage(1);
+    setRiskType(value);
+  }
+
+  function updateProject(value) {
+    setPage(1);
+    setProjectId(value);
+  }
+
+  const totalPages = result?.pagination?.totalPages ?? 0;
+  const reasonLabels = {
+    overdue: 'Overdue',
+    due_soon: 'Due within 7 days',
+    pending_leave_overlap: 'Pending leave overlaps due date',
+    approved_leave_overlap: 'Approved leave overlaps due date',
+  };
+
+  return (
+    <section className="risk-queue" aria-labelledby="risk-queue-title">
+      <div className="risk-queue-heading">
+        <div>
+          <p className="eyebrow">WORK AT RISK</p>
+          <h2 id="risk-queue-title">Needs attention</h2>
+          <p className="muted-copy">Review deadlines and leave impact. Tasks are never reassigned automatically.</p>
+        </div>
+        <div className="risk-queue-filters">
+          <label>
+            Risk
+            <select value={riskType} onChange={(event) => updateRiskType(event.target.value)}>
+              <option value="">All at-risk work</option>
+              <option value="overdue">Overdue</option>
+              <option value="due_soon">Due within 7 days</option>
+              <option value="leave_overlap">Leave overlap</option>
+            </select>
+          </label>
+          <label>
+            Project
+            <select value={projectId} onChange={(event) => updateProject(event.target.value)}>
+              <option value="">All projects</option>
+              {projects.map((project) => (
+                <option key={project._id} value={project._id}>{project.name}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {error ? (
+        <p className="form-error" role="alert">
+          Unable to load at-risk work. Check your workspace access and try again. {error}
+        </p>
+      ) : loadingRisks ? (
+        <p className="empty-state">Loading at-risk work…</p>
+      ) : result?.data?.length ? (
+        <>
+          <div className="risk-queue-list">
+            {result.data.map((task) => (
+              <article className="risk-queue-item" key={task._id}>
+                <div className="risk-queue-task">
+                  <strong>{task.title}</strong>
+                  <span>
+                    {task.projectName || 'Workspace task'}
+                    {' · '}
+                    {task.assigneeName ? `Assigned to ${task.assigneeName}` : 'Unassigned'}
+                  </span>
+                  <span>
+                    {task.status.replace('_', ' ')} · {task.priority} priority · due {formatDate(task.dueDate)}
+                  </span>
+                </div>
+                <div className="risk-queue-reasons">
+                  {task.riskReasons.map((reason) => (
+                    <span className={`risk-reason risk-reason-${reason}`} key={reason}>
+                      {reasonLabels[reason] ?? 'Needs review'}
+                    </span>
+                  ))}
+                </div>
+                <Link
+                  className="risk-review-link"
+                  to={`/tasks?${task.projectId ? `project=${task.projectId}&` : ''}${task.assigneeId ? `assigneeId=${task.assigneeId}` : ''}`}
+                >
+                  Review task
+                </Link>
+              </article>
+            ))}
+          </div>
+          <div className="risk-queue-pagination">
+            <span>{result.pagination.total} at-risk task(s)</span>
+            {totalPages > 1 && (
+              <div>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={page <= 1 || loadingRisks}
+                  onClick={() => setPage((current) => current - 1)}
+                >
+                  Previous
+                </button>
+                <span>Page {page} of {totalPages}</span>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={page >= totalPages || loadingRisks}
+                  onClick={() => setPage((current) => current + 1)}
+                >
+                  Next
+                </button>
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <p className="empty-state">No at-risk tasks match these filters.</p>
+      )}
+    </section>
   );
 }
 
@@ -656,7 +823,7 @@ export default function DashboardPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { projectId: routeProjectId } = useParams();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const activeView = location.pathname.slice(1).split('/')[0] || 'dashboard';
   const [workspaces, setWorkspaces] = useState([]);
   const [workspaceId, setWorkspaceId] = useState('');
@@ -667,8 +834,20 @@ export default function DashboardPage() {
   const [leaveRequests, setLeaveRequests] = useState([]);
   const [summary, setSummary] = useState(null);
   const [projectFilter, setProjectFilter] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState('');
+  const [taskPriorityFilter, setTaskPriorityFilter] = useState('');
+  const [taskDueAfterFilter, setTaskDueAfterFilter] = useState('');
+  const [taskDueBeforeFilter, setTaskDueBeforeFilter] = useState('');
   const [statusDrafts, setStatusDrafts] = useState({});
   const [assigneeDrafts, setAssigneeDrafts] = useState({});
+  const [editingTaskId, setEditingTaskId] = useState('');
+  const [taskEditDraft, setTaskEditDraft] = useState(null);
+  const [archiveConfirmationTaskId, setArchiveConfirmationTaskId] = useState('');
+  const [taskActivityOpenId, setTaskActivityOpenId] = useState('');
+  const [taskHandoverOpenId, setTaskHandoverOpenId] = useState('');
+  const [taskActivities, setTaskActivities] = useState({});
+  const [taskActivityLoadingId, setTaskActivityLoadingId] = useState('');
+  const [taskActivityErrors, setTaskActivityErrors] = useState({});
   const [managerDrafts, setManagerDrafts] = useState({});
   const [roleDrafts, setRoleDrafts] = useState({});
   const [jobTitleDrafts, setJobTitleDrafts] = useState({});
@@ -702,6 +881,16 @@ export default function DashboardPage() {
     halfDayPeriod: 'morning',
   });
   const [projectForm, setProjectForm] = useState({ name: '', description: '', memberIds: [] });
+  const [editingProjectId, setEditingProjectId] = useState('');
+  const [projectEditForm, setProjectEditForm] = useState(null);
+  const [projectBusyId, setProjectBusyId] = useState('');
+  const [projectMessage, setProjectMessage] = useState('');
+  const [archiveConfirmationProjectId, setArchiveConfirmationProjectId] = useState('');
+  const [projectMemberDrafts, setProjectMemberDrafts] = useState({});
+  const [projectMemberSearch, setProjectMemberSearch] = useState('');
+  const [projectMemberRole, setProjectMemberRole] = useState('employee');
+  const [projectMemberSavingId, setProjectMemberSavingId] = useState('');
+  const [projectMemberMessages, setProjectMemberMessages] = useState({});
   const [memberForm, setMemberForm] = useState({
     name: '',
     email: '',
@@ -711,6 +900,7 @@ export default function DashboardPage() {
   });
   const [taskForm, setTaskForm] = useState({
     title: '',
+    description: '',
     projectId: '',
     priority: 'medium',
     dueDate: '',
@@ -730,7 +920,7 @@ export default function DashboardPage() {
   const isSuperAdmin = workspace?.role === 'super_admin';
   const isManager = workspace?.role === 'manager';
   const canManageHierarchy = isSuperAdmin || isManager;
-  const canCreateTasks = workspace?.role !== 'manager';
+  const canCreateTasks = ['super_admin', 'owner', 'employee'].includes(workspace?.role);
   const selectedProject = projects.find((project) => project._id === taskForm.projectId)
     ?? (projectDetail?._id === taskForm.projectId ? projectDetail : null);
   const assignableMembers = selectedProject
@@ -738,6 +928,19 @@ export default function DashboardPage() {
       (memberId) => String(memberId) === member.user.id,
     ))
     : members.filter((member) => member.user.active && member.role);
+  const projectMemberCandidates = members.filter((member) => (
+    member.user.active
+    && member.role
+    && (!projectMemberRole || member.role === projectMemberRole)
+    && `${member.user.name} ${member.user.email}`.toLowerCase()
+      .includes(projectMemberSearch.trim().toLowerCase())
+  ));
+  const selectedProjectMemberIds = currentProject
+    ? projectMemberDrafts[currentProject._id] ?? currentProject.memberIds.map(String)
+    : [];
+  const hasProjectMemberChanges = currentProject
+    && selectedProjectMemberIds.slice().sort().join(',')
+      !== currentProject.memberIds.map(String).slice().sort().join(',');
   const memberIds = new Set(members.map((member) => member.user.id));
   const hierarchyRoots = members.filter(
     (member) => !member.managerId || !memberIds.has(member.managerId),
@@ -777,13 +980,25 @@ export default function DashboardPage() {
     setLoading(true);
     const taskParams = {
       ...(projectFilter ? { projectId: projectFilter } : {}),
-      ...(activeView === 'tasks' && searchParams.get('assigneeId')
+      ...((activeView === 'tasks' || routeProjectId) && searchParams.get('assigneeId')
         ? { assigneeId: searchParams.get('assigneeId') }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskStatusFilter
+        ? { status: taskStatusFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskPriorityFilter
+        ? { priority: taskPriorityFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskDueAfterFilter
+        ? { dueAfter: taskDueAfterFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskDueBeforeFilter
+        ? { dueBefore: taskDueBeforeFilter }
         : {}),
       limit: 100,
     };
     const needsTasks = ['dashboard', 'tasks', 'performance'].includes(activeView) || Boolean(routeProjectId);
-    const needsMembers = ['tasks', 'team'].includes(activeView)
+    const needsMembers = ['tasks', 'team', 'capacity'].includes(activeView)
       || activeView === 'performance'
       || Boolean(routeProjectId)
       || (activeView === 'projects' && isSuperAdmin);
@@ -791,7 +1006,7 @@ export default function DashboardPage() {
       api.get(`/workspaces/${workspaceId}/projects`),
       needsTasks
         ? routeProjectId
-          ? loadProjectTasks(workspaceId, routeProjectId)
+          ? loadProjectTasks(workspaceId, routeProjectId, taskParams)
           : api.get(`/workspaces/${workspaceId}/tasks`, { params: taskParams })
         : Promise.resolve(null),
       routeProjectId
@@ -826,7 +1041,18 @@ export default function DashboardPage() {
     return () => {
       active = false;
     };
-  }, [workspaceId, projectFilter, activeView, routeProjectId, searchParams, isSuperAdmin]);
+  }, [
+    workspaceId,
+    projectFilter,
+    taskStatusFilter,
+    taskPriorityFilter,
+    taskDueAfterFilter,
+    taskDueBeforeFilter,
+    activeView,
+    routeProjectId,
+    searchParams,
+    isSuperAdmin,
+  ]);
 
   useEffect(() => {
     const requestedProject = routeProjectId
@@ -839,13 +1065,25 @@ export default function DashboardPage() {
     if (!workspaceId) return;
     const taskParams = {
       ...(projectFilter ? { projectId: projectFilter } : {}),
-      ...(activeView === 'tasks' && searchParams.get('assigneeId')
+      ...((activeView === 'tasks' || routeProjectId) && searchParams.get('assigneeId')
         ? { assigneeId: searchParams.get('assigneeId') }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskStatusFilter
+        ? { status: taskStatusFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskPriorityFilter
+        ? { priority: taskPriorityFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskDueAfterFilter
+        ? { dueAfter: taskDueAfterFilter }
+        : {}),
+      ...((activeView === 'tasks' || routeProjectId) && taskDueBeforeFilter
+        ? { dueBefore: taskDueBeforeFilter }
         : {}),
       limit: 100,
     };
     const needsTasks = ['dashboard', 'tasks', 'performance'].includes(activeView) || Boolean(routeProjectId);
-    const needsMembers = ['tasks', 'team'].includes(activeView)
+    const needsMembers = ['tasks', 'team', 'capacity'].includes(activeView)
       || activeView === 'performance'
       || Boolean(routeProjectId)
       || (activeView === 'projects' && isSuperAdmin);
@@ -853,7 +1091,7 @@ export default function DashboardPage() {
       api.get(`/workspaces/${workspaceId}/projects`),
       needsTasks
         ? routeProjectId
-          ? loadProjectTasks(workspaceId, routeProjectId)
+          ? loadProjectTasks(workspaceId, routeProjectId, taskParams)
           : api.get(`/workspaces/${workspaceId}/tasks`, { params: taskParams })
         : Promise.resolve(null),
       routeProjectId
@@ -904,12 +1142,124 @@ export default function DashboardPage() {
     }
   }
 
+  async function saveProjectMembers(project) {
+    const memberIds = projectMemberDrafts[project._id] ?? project.memberIds.map(String);
+    setProjectMemberSavingId(project._id);
+    setProjectMemberMessages((messages) => ({ ...messages, [project._id]: '' }));
+    try {
+      const { data } = await api.patch(
+        `/workspaces/${workspaceId}/projects/${project._id}`,
+        { memberIds },
+        { headers: { 'If-Match': projectEtag(project) } },
+      );
+      setProjectDetail(data.data);
+      setProjects((current) => current.map((item) => (item._id === project._id ? data.data : item)));
+      setProjectMemberDrafts((drafts) => {
+        const next = { ...drafts };
+        delete next[project._id];
+        return next;
+      });
+      setProjectMemberMessages((messages) => ({
+        ...messages,
+        [project._id]: 'Project members updated. Eligible members are now available in task assignment.',
+      }));
+    } catch (saveError) {
+      setProjectMemberMessages((messages) => ({
+        ...messages,
+        [project._id]: requestMessage(saveError),
+      }));
+    } finally {
+      setProjectMemberSavingId('');
+    }
+  }
+
+  function startEditingProject(project) {
+    setEditingProjectId(project._id);
+    setProjectEditForm({
+      name: project.name,
+      description: project.description ?? '',
+      startDate: project.startDate ? project.startDate.slice(0, 10) : '',
+      dueDate: project.dueDate ? project.dueDate.slice(0, 10) : '',
+    });
+    setArchiveConfirmationProjectId('');
+    setProjectMessage('');
+  }
+
+  async function saveProjectDetails(event, project) {
+    event.preventDefault();
+    if (!projectEditForm) return;
+    setProjectBusyId(project._id);
+    setProjectMessage('');
+    try {
+      const { data } = await api.patch(
+        `/workspaces/${workspaceId}/projects/${project._id}`,
+        {
+          name: projectEditForm.name,
+          description: projectEditForm.description,
+          startDate: projectEditForm.startDate || null,
+          dueDate: projectEditForm.dueDate || null,
+        },
+        { headers: { 'If-Match': projectEtag(project) } },
+      );
+      setProjectDetail(data.data);
+      setProjects((current) => current.map((item) => (item._id === project._id ? data.data : item)));
+      setEditingProjectId('');
+      setProjectEditForm(null);
+      setProjectMessage('Project details saved.');
+    } catch (saveError) {
+      if (saveError.response?.status === 409) {
+        try {
+          await refreshData();
+          setProjectMessage('This project changed elsewhere. Your edits are preserved; review the latest project and save again.');
+        } catch (refreshError) {
+          setProjectMessage(requestMessage(refreshError));
+        }
+      } else {
+        setProjectMessage(requestMessage(saveError));
+      }
+    } finally {
+      setProjectBusyId('');
+    }
+  }
+
+  async function archiveProject(project) {
+    setProjectBusyId(project._id);
+    setProjectMessage('');
+    try {
+      await api.delete(
+        `/workspaces/${workspaceId}/projects/${project._id}`,
+        { headers: { 'If-Match': projectEtag(project) } },
+      );
+      setArchiveConfirmationProjectId('');
+      navigate('/projects');
+      try {
+        await refreshData();
+      } catch (refreshError) {
+        setError(`Project archived, but the workspace could not be refreshed: ${requestMessage(refreshError)}`);
+      }
+    } catch (archiveError) {
+      if (archiveError.response?.status === 409) {
+        try {
+          await refreshData();
+          setProjectMessage('This project changed elsewhere. Review the latest project before confirming the archive.');
+        } catch (refreshError) {
+          setProjectMessage(requestMessage(refreshError));
+        }
+      } else {
+        setProjectMessage(requestMessage(archiveError));
+      }
+    } finally {
+      setProjectBusyId('');
+    }
+  }
+
   async function handleCreateTask(event) {
     event.preventDefault();
     setError('');
     try {
       await api.post(`/workspaces/${workspaceId}/tasks`, {
         title: taskForm.title,
+        description: taskForm.description,
         projectId: taskForm.projectId || null,
         priority: taskForm.priority,
         dueDate: taskForm.dueDate || null,
@@ -917,6 +1267,7 @@ export default function DashboardPage() {
       });
       setTaskForm({
         title: '',
+        description: '',
         projectId: projectFilter,
         priority: 'medium',
         dueDate: '',
@@ -931,6 +1282,123 @@ export default function DashboardPage() {
       await refreshData();
     } catch (refreshError) {
       setError(`Task created, but the workspace could not be refreshed: ${requestMessage(refreshError)}`);
+    }
+  }
+
+  function startEditingTask(task) {
+    setEditingTaskId(task._id);
+    setTaskEditDraft({
+      title: task.title,
+      description: task.description ?? '',
+      projectId: task.projectId ?? '',
+      priority: task.priority,
+      dueDate: task.dueDate ? task.dueDate.slice(0, 10) : '',
+    });
+    setArchiveConfirmationTaskId('');
+    setRowMessages((messages) => ({ ...messages, [task._id]: '' }));
+  }
+
+  async function saveTaskDetails(event, task) {
+    event.preventDefault();
+    if (!taskEditDraft) return;
+    setTaskBusyId(task._id);
+    setRowMessages((messages) => ({ ...messages, [task._id]: '' }));
+    try {
+      const { data } = await api.patch(
+        `/workspaces/${workspaceId}/tasks/${task._id}`,
+        {
+          title: taskEditDraft.title,
+          description: taskEditDraft.description,
+          projectId: taskEditDraft.projectId || null,
+          priority: taskEditDraft.priority,
+          dueDate: taskEditDraft.dueDate || null,
+        },
+        { headers: { 'If-Match': taskEtag(task) } },
+      );
+      setTasks((current) => current.map((item) => (item._id === task._id ? data.data : item)));
+      setEditingTaskId('');
+      setTaskEditDraft(null);
+      try {
+        await refreshData();
+      } catch (refreshError) {
+        setRowMessages((messages) => ({
+          ...messages,
+          [task._id]: `Task saved, but the workspace could not be refreshed: ${requestMessage(refreshError)}`,
+        }));
+      }
+    } catch (updateError) {
+      if (updateError.response?.status === 409) {
+        try {
+          await refreshData();
+          setRowMessages((messages) => ({
+            ...messages,
+            [task._id]: 'This task changed elsewhere. Your edits are preserved; review the latest task and save again.',
+          }));
+        } catch (refreshError) {
+          setRowMessages((messages) => ({ ...messages, [task._id]: requestMessage(refreshError) }));
+        }
+      } else {
+        setRowMessages((messages) => ({ ...messages, [task._id]: requestMessage(updateError) }));
+      }
+    } finally {
+      setTaskBusyId('');
+    }
+  }
+
+  async function archiveTask(task) {
+    setTaskBusyId(task._id);
+    setRowMessages((messages) => ({ ...messages, [task._id]: '' }));
+    try {
+      await api.delete(
+        `/workspaces/${workspaceId}/tasks/${task._id}`,
+        { headers: { 'If-Match': taskEtag(task) } },
+      );
+      setTasks((current) => current.filter((item) => item._id !== task._id));
+      setArchiveConfirmationTaskId('');
+      try {
+        await refreshData();
+      } catch (refreshError) {
+        setError(`Task archived, but the workspace could not be refreshed: ${requestMessage(refreshError)}`);
+      }
+    } catch (archiveError) {
+      if (archiveError.response?.status === 409) {
+        try {
+          await refreshData();
+          setRowMessages((messages) => ({
+            ...messages,
+            [task._id]: 'This task changed elsewhere. Review the latest task before confirming the archive.',
+          }));
+        } catch (refreshError) {
+          setRowMessages((messages) => ({ ...messages, [task._id]: requestMessage(refreshError) }));
+        }
+      } else {
+        setRowMessages((messages) => ({ ...messages, [task._id]: requestMessage(archiveError) }));
+      }
+    } finally {
+      setTaskBusyId('');
+    }
+  }
+
+  async function toggleTaskActivity(task) {
+    if (taskActivityOpenId === task._id) {
+      setTaskActivityOpenId('');
+      return;
+    }
+    setTaskActivityOpenId(task._id);
+    setTaskActivityLoadingId(task._id);
+    setTaskActivityErrors((errors) => ({ ...errors, [task._id]: '' }));
+    try {
+      const { data } = await api.get(
+        `/workspaces/${workspaceId}/tasks/${task._id}/activity`,
+      );
+      setTaskActivities((activities) => ({ ...activities, [task._id]: data.data }));
+    } catch (activityError) {
+      setTaskActivityErrors((errors) => ({
+        ...errors,
+        [task._id]: requestMessage(activityError),
+      }));
+    } finally {
+      setTaskActivityLoadingId('');
     }
   }
 
@@ -1167,14 +1635,60 @@ export default function DashboardPage() {
         `/workspaces/${workspaceId}/leave-requests/${request._id}/impact`,
       );
       setLeaveImpacts((impacts) => ({ ...impacts, [request._id]: data.data }));
+      return true;
     } catch (impactError) {
       setLeaveMessages((messages) => ({
         ...messages,
         [request._id]: requestMessage(impactError),
       }));
+      return false;
     } finally {
       setLeaveBusyId('');
     }
+  }
+
+  async function assignLeaveCover(request, task, candidate) {
+    const busyKey = `${request._id}:assign:${task._id}`;
+    setLeaveBusyId(busyKey);
+    setLeaveMessages((messages) => ({ ...messages, [request._id]: '' }));
+    try {
+      const { data } = await api.patch(
+        `/workspaces/${workspaceId}/tasks/${task._id}/assignee`,
+        { assigneeId: candidate.userId },
+        { headers: { 'If-Match': taskEtag(task) } },
+      );
+      setTasks((current) => current.map((item) => (item._id === task._id ? data.data : item)));
+    } catch (assignError) {
+      if (assignError.response?.status === 409) {
+        await loadLeaveImpact(request);
+        setLeaveMessages((messages) => ({
+          ...messages,
+          [request._id]: 'Task availability changed. Review the refreshed recommendations before retrying.',
+        }));
+        return;
+      }
+      setLeaveMessages((messages) => ({
+        ...messages,
+        [request._id]: requestMessage(assignError),
+      }));
+      setLeaveBusyId('');
+      return;
+    }
+
+    let refreshWarning = '';
+    try {
+      await refreshData();
+    } catch (refreshError) {
+      refreshWarning = ` Workspace refresh failed: ${requestMessage(refreshError)}`;
+    }
+    const refreshed = await loadLeaveImpact(request);
+    setLeaveMessages((messages) => ({
+      ...messages,
+      [request._id]: refreshed
+        ? `Task assigned to ${candidate.name}.${refreshWarning}`
+        : `Task assigned to ${candidate.name}, but task impact could not be refreshed.${refreshWarning}`,
+    }));
+    setLeaveBusyId('');
   }
 
   async function saveTaskStatus(task, status) {
@@ -1326,8 +1840,10 @@ export default function DashboardPage() {
           <nav className="workspace-nav" aria-label="Workspace navigation">
             <Link className={`workspace-nav-link ${activeView === 'dashboard' ? 'is-selected' : ''}`} to="/dashboard">Dashboard</Link>
             <Link className={`workspace-nav-link ${activeView === 'tasks' ? 'is-selected' : ''}`} to="/tasks">Tasks</Link>
+            <Link className={`workspace-nav-link ${activeView === 'at-risk' ? 'is-selected' : ''}`} to="/at-risk">At risk</Link>
             <Link className={`workspace-nav-link ${activeView === 'projects' ? 'is-selected' : ''}`} to="/projects">Projects</Link>
             <Link className={`workspace-nav-link ${activeView === 'team' ? 'is-selected' : ''}`} to="/team">Team</Link>
+            <Link className={`workspace-nav-link ${activeView === 'capacity' ? 'is-selected' : ''}`} to="/capacity">Capacity</Link>
             <Link className={`workspace-nav-link ${activeView === 'performance' ? 'is-selected' : ''}`} to="/performance">Performance</Link>
             <Link className={`workspace-nav-link ${activeView === 'leave' ? 'is-selected' : ''}`} to="/leave">Leave</Link>
             <Link className="workspace-nav-link" to="/resources">Resources</Link>
@@ -1364,16 +1880,20 @@ export default function DashboardPage() {
                 : ({
                 dashboard: `Good work starts with clarity, ${user?.name?.split(' ')[0]}.`,
                 tasks: 'Tasks',
+                'at-risk': 'At-risk work',
                 projects: 'Projects',
                 team: 'Team',
+                capacity: 'Capacity planning',
                 performance: 'Performance feedback',
                 leave: 'Leave requests',
                   }[activeView] ?? 'Workspace')}</h1>
               <p className="intro">{{
                 dashboard: 'Here’s what’s moving across your workspace today.',
                 tasks: 'Review and update work across your workspace.',
+                'at-risk': 'Review overdue, due-soon, and leave-affected tasks.',
                 projects: 'Organize work into focused projects.',
                 team: 'Manage workspace access and reporting lines.',
+                capacity: 'Plan schedules, holidays, skills, and team workload.',
                 performance: 'Review evidence-based ratings and coaching feedback.',
                 leave: 'Manage your requests and assigned reviews.',
               }[activeView] ?? ''}</p>
@@ -1466,14 +1986,38 @@ export default function DashboardPage() {
                 </>
               )}
 
-              {activeView === 'performance' && (
-                <PerformanceFeedbackPanel
+              {activeView === 'dashboard' && (
+                <AtRiskQueue workspaceId={workspaceId} projects={projects} />
+              )}
+              {activeView === 'at-risk' && (
+                <AtRiskQueue workspaceId={workspaceId} projects={projects} />
+              )}
+
+              {activeView === 'capacity' && (
+                <CapacityPlanningPanel
                   workspaceId={workspaceId}
                   members={members}
-                  tasks={visibleTasks}
                   role={workspace?.role}
                   user={user}
                 />
+              )}
+
+              {activeView === 'performance' && (
+                <>
+                  <PerformanceIndicatorsSection
+                    workspaceId={workspaceId}
+                    members={members}
+                    role={workspace?.role}
+                    user={user}
+                  />
+                  <PerformanceFeedbackPanel
+                    workspaceId={workspaceId}
+                    members={members}
+                    tasks={visibleTasks}
+                    role={workspace?.role}
+                    user={user}
+                  />
+                </>
               )}
 
               {activeView === 'team' && <section className="member-panel">
@@ -1792,6 +2336,15 @@ export default function DashboardPage() {
                       onChange={(event) => setTaskForm({ ...taskForm, title: event.target.value })}
                     />
                   </label>
+                  <label className="task-title-field">
+                    Description <span className="optional-label">Optional</span>
+                    <textarea
+                      maxLength={5000}
+                      rows={3}
+                      value={taskForm.description}
+                      onChange={(event) => setTaskForm({ ...taskForm, description: event.target.value })}
+                    />
+                  </label>
                   <div className="task-form-grid">
                     <label>
                       Project
@@ -2018,6 +2571,25 @@ export default function DashboardPage() {
                                       <Link to={`/tasks?${task.projectId ? `project=${task.projectId}&` : ''}assigneeId=${request.employeeId}`}>
                                         review assignment
                                       </Link>
+                                      <ul>
+                                        {task.eligibleCandidates.length ? task.eligibleCandidates.map((candidate) => (
+                                          <li key={candidate.userId}>
+                                            {candidate.name} · workload fit estimate {candidate.recommendationFit}/100
+                                            {' · '}
+                                            {candidate.openTasks} open, {candidate.overdueTasks} overdue, {candidate.dueSoonTasks} due soon
+                                            {canAssignTasks && (
+                                              <button
+                                                className="text-button"
+                                                type="button"
+                                                disabled={rowBusy}
+                                                onClick={() => assignLeaveCover(request, task, candidate)}
+                                              >
+                                                Assign to {candidate.name}
+                                              </button>
+                                            )}
+                                          </li>
+                                        )) : <li>No eligible replacement candidates.</li>}
+                                      </ul>
                                     </li>
                                   ))}
                                 </ul>
@@ -2103,7 +2675,122 @@ export default function DashboardPage() {
 
               {routeProjectId && currentProject && (
                 <section className="project-overview">
-                  <p className="muted-copy">{currentProject.description || 'No project description.'}</p>
+                  {editingProjectId === currentProject._id && projectEditForm ? (
+                    <form
+                      className="project-edit-form"
+                      onSubmit={(event) => saveProjectDetails(event, currentProject)}
+                    >
+                      <label>
+                        Project name
+                        <input
+                          required
+                          minLength={2}
+                          maxLength={120}
+                          value={projectEditForm.name}
+                          onChange={(event) => setProjectEditForm({
+                            ...projectEditForm,
+                            name: event.target.value,
+                          })}
+                        />
+                      </label>
+                      <label>
+                        Description
+                        <textarea
+                          maxLength={2000}
+                          rows={3}
+                          value={projectEditForm.description}
+                          onChange={(event) => setProjectEditForm({
+                            ...projectEditForm,
+                            description: event.target.value,
+                          })}
+                        />
+                      </label>
+                      <div className="task-form-grid">
+                        <label>
+                          Start date
+                          <input
+                            type="date"
+                            value={projectEditForm.startDate}
+                            onChange={(event) => setProjectEditForm({
+                              ...projectEditForm,
+                              startDate: event.target.value,
+                            })}
+                          />
+                        </label>
+                        <label>
+                          Due date
+                          <input
+                            type="date"
+                            value={projectEditForm.dueDate}
+                            onChange={(event) => setProjectEditForm({
+                              ...projectEditForm,
+                              dueDate: event.target.value,
+                            })}
+                          />
+                        </label>
+                      </div>
+                      <div className="form-actions">
+                        <button className="primary-button compact-button" type="submit" disabled={projectBusyId === currentProject._id}>
+                          {projectBusyId === currentProject._id ? 'Saving…' : 'Save project'}
+                        </button>
+                        <button
+                          className="text-button"
+                          type="button"
+                          disabled={projectBusyId === currentProject._id}
+                          onClick={() => {
+                            setEditingProjectId('');
+                            setProjectEditForm(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div className="project-overview-heading">
+                      <p className="muted-copy">{currentProject.description || 'No project description.'}</p>
+                      {isWorkspaceAdmin && (
+                        <div className="project-overview-actions">
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() => startEditingProject(currentProject)}
+                          >
+                            Edit project
+                          </button>
+                          {archiveConfirmationProjectId === currentProject._id ? (
+                            <>
+                              <button
+                                className="reject-button"
+                                type="button"
+                                disabled={projectBusyId === currentProject._id}
+                                onClick={() => archiveProject(currentProject)}
+                              >
+                                {projectBusyId === currentProject._id ? 'Archiving…' : 'Confirm archive'}
+                              </button>
+                              <button
+                                className="text-button"
+                                type="button"
+                                disabled={projectBusyId === currentProject._id}
+                                onClick={() => setArchiveConfirmationProjectId('')}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className="text-button"
+                              type="button"
+                              onClick={() => setArchiveConfirmationProjectId(currentProject._id)}
+                            >
+                              Archive project
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {projectMessage && <p className="task-row-message" role="status">{projectMessage}</p>}
                   <div className="project-overview-stats">
                     {taskStatuses.map((status) => (
                       <StatCard
@@ -2120,6 +2807,109 @@ export default function DashboardPage() {
                       tone="rose"
                     />
                   </div>
+                  {isWorkspaceAdmin && (
+                    <form
+                      className="project-members-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        saveProjectMembers(currentProject);
+                      }}
+                    >
+                      <div>
+                        <h2>Project members</h2>
+                        <p className="muted-copy">
+                          Only active workspace members added here can be assigned to this project's tasks.
+                        </p>
+                      </div>
+                      <label>
+                        Workspace role
+                        <select
+                          value={projectMemberRole}
+                          onChange={(event) => setProjectMemberRole(event.target.value)}
+                        >
+                          <option value="">All roles</option>
+                          <option value="employee">Employee</option>
+                          <option value="manager">Manager</option>
+                          <option value="super_admin">Super Admin</option>
+                          <option value="owner">Owner</option>
+                          <option value="it_admin">IT Admin</option>
+                          <option value="procurement">Procurement</option>
+                          <option value="finance">Finance</option>
+                        </select>
+                      </label>
+                      {projectMemberRole === 'manager' && (
+                        <p className="muted-copy">
+                          This filter only shows managers. Choose Employee to find and add an employee to the project.
+                        </p>
+                      )}
+                      <label>
+                        Search employees
+                        <input
+                          type="search"
+                          value={projectMemberSearch}
+                          onChange={(event) => setProjectMemberSearch(event.target.value)}
+                          placeholder="Search by name or email"
+                          autoComplete="off"
+                        />
+                      </label>
+                      <fieldset className="project-member-options">
+                        <legend>Eligible members</legend>
+                        <span className="optional-label">
+                          {selectedProjectMemberIds.length} member(s) selected
+                        </span>
+                        {projectMemberCandidates.map((member) => {
+                          const isSelected = selectedProjectMemberIds.includes(member.user.id);
+                          const openTaskCount = visibleTasks.filter((task) => (
+                            task.assigneeId === member.user.id && task.status !== 'completed'
+                          )).length;
+                          return (
+                            <label key={member.user.id}>
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                disabled={projectMemberSavingId === currentProject._id}
+                                onChange={(event) => {
+                                  const nextIds = event.target.checked
+                                    ? [...selectedProjectMemberIds, member.user.id]
+                                    : selectedProjectMemberIds.filter((id) => id !== member.user.id);
+                                  setProjectMemberDrafts((drafts) => ({
+                                    ...drafts,
+                                    [currentProject._id]: nextIds,
+                                  }));
+                                }}
+                              />
+                              <span>
+                                {member.user.name} · {member.role.replace(/_/g, ' ')} · {openTaskCount} open task(s)
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </fieldset>
+                      {projectMemberCandidates.length === 0 && (
+                        <p className="muted-copy">No active employees match that search.</p>
+                      )}
+                      {projectMemberMessages[currentProject._id] && (
+                        <p className="task-row-message" role="status">
+                          {projectMemberMessages[currentProject._id]}
+                        </p>
+                      )}
+                      {!hasProjectMemberChanges && (
+                        <p className="muted-copy">
+                          No membership changes to save yet. Find and check the employee you want to add.
+                        </p>
+                      )}
+                      <button
+                        className="primary-button compact-button"
+                        type="submit"
+                        disabled={
+                          projectMemberSavingId === currentProject._id
+                          || !hasProjectMemberChanges
+                        }
+                      >
+                        {projectMemberSavingId === currentProject._id ? 'Saving…' : 'Save project members'}
+                      </button>
+                    </form>
+                  )}
                   <section className="project-workload">
                     <h2>Work assigned to the team</h2>
                     {members
@@ -2154,6 +2944,88 @@ export default function DashboardPage() {
                   </div>
                   <span className="task-count">{visibleTasks.length} tasks</span>
                 </div>
+                <div className="task-filter-bar" aria-label="Task filters">
+                  <label>
+                    Status
+                    <select value={taskStatusFilter} onChange={(event) => setTaskStatusFilter(event.target.value)}>
+                      <option value="">All statuses</option>
+                      {taskStatuses.map((status) => (
+                        <option key={status.value} value={status.value}>{status.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Priority
+                    <select value={taskPriorityFilter} onChange={(event) => setTaskPriorityFilter(event.target.value)}>
+                      <option value="">All priorities</option>
+                      {priorities.map((priority) => (
+                        <option key={priority} value={priority}>{priority}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Assignee
+                    <select
+                      value={searchParams.get('assigneeId') ?? ''}
+                      onChange={(event) => setSearchParams((current) => {
+                        const next = new URLSearchParams(current);
+                        if (event.target.value) next.set('assigneeId', event.target.value);
+                        else next.delete('assigneeId');
+                        return next;
+                      })}
+                    >
+                      <option value="">All assignees</option>
+                      {members.map((member) => (
+                        <option key={member.user.id} value={member.user.id}>{member.user.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Due from
+                    <input
+                      type="date"
+                      max={taskDueBeforeFilter || undefined}
+                      value={taskDueAfterFilter}
+                      onChange={(event) => setTaskDueAfterFilter(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Due through
+                    <input
+                      type="date"
+                      min={taskDueAfterFilter || undefined}
+                      value={taskDueBeforeFilter}
+                      onChange={(event) => setTaskDueBeforeFilter(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    className="text-button"
+                    type="button"
+                    disabled={
+                      !taskStatusFilter
+                      && !taskPriorityFilter
+                      && !taskDueAfterFilter
+                      && !taskDueBeforeFilter
+                      && !searchParams.get('assigneeId')
+                      && !projectFilter
+                    }
+                    onClick={() => {
+                      setTaskStatusFilter('');
+                      setTaskPriorityFilter('');
+                      setTaskDueAfterFilter('');
+                      setTaskDueBeforeFilter('');
+                      if (!routeProjectId) setProjectFilter('');
+                      setSearchParams((current) => {
+                        const next = new URLSearchParams(current);
+                        next.delete('assigneeId');
+                        if (!routeProjectId) next.delete('project');
+                        return next;
+                      });
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                </div>
 
                 {loading ? (
                   <p className="empty-state">Loading your workspace…</p>
@@ -2180,35 +3052,190 @@ export default function DashboardPage() {
                           (memberId) => String(memberId) === member.user.id,
                         ))
                       ));
+                      const canUpdateTaskStatus = isWorkspaceAdmin || (
+                        workspace?.role === 'employee'
+                        && (
+                          String(task.createdBy) === String(user?.id)
+                          || String(task.assigneeId ?? '') === String(user?.id)
+                        )
+                      );
+                      const canEditTask = isWorkspaceAdmin || (
+                        workspace?.role === 'employee'
+                        && String(task.createdBy) === String(user?.id)
+                      );
+                      const isEditingTask = editingTaskId === task._id;
                       const assignedMember = members.find((member) => member.user.id === task.assigneeId);
                       const rowBusy = taskBusyId === task._id;
                       return (
                         <article className="task-row" key={task._id}>
                           <div className={`task-status-mark status-${task.status}`} aria-hidden="true" />
                           <div className="task-details">
-                            <strong>{task.title}</strong>
-                            <div className="task-meta">
-                              <span className={`priority priority-${task.priority}`}>{task.priority}</span>
-                              {task.dueDate && (
-                                <span>Due {new Date(task.dueDate).toLocaleDateString()}</span>
-                              )}
-                              {task.projectId && (
-                                <span className="task-project-name">
-                                  {projects.find((item) => item._id === task.projectId)?.name}
-                                </span>
-                              )}
-                              {!canAssignTasks && (
-                                <span>
-                                  Assigned to {assignedMember?.user.name ?? (task.assigneeId ? 'Unavailable member' : 'Nobody')}
-                                </span>
-                              )}
-                            </div>
+                            {isEditingTask ? (
+                              <form className="task-edit-form" onSubmit={(event) => saveTaskDetails(event, task)}>
+                                <label>
+                                  Task title
+                                  <input
+                                    required
+                                    minLength={2}
+                                    maxLength={160}
+                                    value={taskEditDraft?.title ?? ''}
+                                    onChange={(event) => setTaskEditDraft({
+                                      ...taskEditDraft,
+                                      title: event.target.value,
+                                    })}
+                                  />
+                                </label>
+                                <label>
+                                  Description
+                                  <textarea
+                                    maxLength={5000}
+                                    rows={3}
+                                    value={taskEditDraft?.description ?? ''}
+                                    onChange={(event) => setTaskEditDraft({
+                                      ...taskEditDraft,
+                                      description: event.target.value,
+                                    })}
+                                  />
+                                </label>
+                                <div className="task-form-grid">
+                                  <label>
+                                    Project
+                                    <select
+                                      value={taskEditDraft?.projectId ?? ''}
+                                      onChange={(event) => setTaskEditDraft({
+                                        ...taskEditDraft,
+                                        projectId: event.target.value,
+                                      })}
+                                    >
+                                      <option value="">No project</option>
+                                      {projects.map((project) => (
+                                        <option key={project._id} value={project._id}>{project.name}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  <label>
+                                    Priority
+                                    <select
+                                      value={taskEditDraft?.priority ?? task.priority}
+                                      onChange={(event) => setTaskEditDraft({
+                                        ...taskEditDraft,
+                                        priority: event.target.value,
+                                      })}
+                                    >
+                                      {priorities.map((priority) => (
+                                        <option key={priority} value={priority}>{priority}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  <label>
+                                    Due date
+                                    <input
+                                      type="date"
+                                      value={taskEditDraft?.dueDate ?? ''}
+                                      onChange={(event) => setTaskEditDraft({
+                                        ...taskEditDraft,
+                                        dueDate: event.target.value,
+                                      })}
+                                    />
+                                  </label>
+                                </div>
+                                <div className="form-actions">
+                                  <button className="primary-button compact-button" type="submit" disabled={rowBusy}>
+                                    {rowBusy ? 'Saving…' : 'Save task'}
+                                  </button>
+                                  <button
+                                    className="text-button"
+                                    type="button"
+                                    disabled={rowBusy}
+                                    onClick={() => {
+                                      setEditingTaskId('');
+                                      setTaskEditDraft(null);
+                                    }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <>
+                                <strong>{task.title}</strong>
+                                {task.description && <p className="muted-copy">{task.description}</p>}
+                                <div className="task-meta">
+                                  <span className={`priority priority-${task.priority}`}>{task.priority}</span>
+                                  {task.dueDate && (
+                                    <span>Due {new Date(task.dueDate).toLocaleDateString()}</span>
+                                  )}
+                                  {task.completedAt && (
+                                    <span>Completed {new Date(task.completedAt).toLocaleDateString()}</span>
+                                  )}
+                                  {task.projectId && (
+                                    <span className="task-project-name">
+                                      {projects.find((item) => item._id === task.projectId)?.name}
+                                    </span>
+                                  )}
+                                  {!canAssignTasks && (
+                                    <span>
+                                      Assigned to {assignedMember?.user.name ?? (task.assigneeId ? 'Unavailable member' : 'Nobody')}
+                                    </span>
+                                  )}
+                                  {task.assigneeId === user?.id && workspace?.role === 'employee' && (
+                                    <span className="task-assignment-hint">Assigned to you · update status as work progresses</span>
+                                  )}
+                                  {!canUpdateTaskStatus && (
+                                    <span className="task-status-label">
+                                      Status: {taskStatuses.find((status) => status.value === task.status)?.label ?? task.status}
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            )}
                             {rowMessages[task._id] && (
                               <p className="task-row-message" role="status">{rowMessages[task._id]}</p>
                             )}
                           </div>
                           <div className="task-actions">
-                            {workspace?.role !== 'manager' && (
+                            {canEditTask && !isEditingTask && (
+                              <button
+                                className="text-button"
+                                type="button"
+                                disabled={rowBusy}
+                                onClick={() => startEditingTask(task)}
+                              >
+                                Edit
+                              </button>
+                            )}
+                            {canEditTask && !isEditingTask && (
+                              archiveConfirmationTaskId === task._id ? (
+                                <>
+                                  <button
+                                    className="reject-button"
+                                    type="button"
+                                    disabled={rowBusy}
+                                    onClick={() => archiveTask(task)}
+                                  >
+                                    {rowBusy ? 'Archiving…' : 'Confirm archive'}
+                                  </button>
+                                  <button
+                                    className="text-button"
+                                    type="button"
+                                    disabled={rowBusy}
+                                    onClick={() => setArchiveConfirmationTaskId('')}
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  className="text-button"
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => setArchiveConfirmationTaskId(task._id)}
+                                >
+                                  Archive
+                                </button>
+                              )
+                            )}
+                            {!isEditingTask && canUpdateTaskStatus && (
                               <select
                                 aria-label={`Status for ${task.title}`}
                                 value={draftStatus ?? task.status}
@@ -2220,7 +3247,7 @@ export default function DashboardPage() {
                                 ))}
                               </select>
                             )}
-                            {workspace?.role !== 'manager' && hasDraft && (
+                            {!isEditingTask && canUpdateTaskStatus && hasDraft && (
                               <button
                                 className="retry-button"
                                 type="button"
@@ -2229,7 +3256,7 @@ export default function DashboardPage() {
                                 Retry
                               </button>
                             )}
-                            {canAssignTasks && (
+                            {!isEditingTask && canAssignTasks && (
                               <>
                                 <select
                                   className="task-assignee-select"
@@ -2263,9 +3290,24 @@ export default function DashboardPage() {
                                         ? 'Add an active direct report to this project before assigning this task.'
                                         : 'Add an active direct report before assigning this task.'
                                       : taskProject
-                                        ? 'Add an active member to this project before assigning this task.'
+                                        ? (
+                                          <>
+                                            Add an active member to this project before assigning this task.{' '}
+                                            {isWorkspaceAdmin && (
+                                              <Link to={`/projects/${taskProject._id}`}>Manage project members</Link>
+                                            )}
+                                          </>
+                                        )
                                         : 'No active workspace members are eligible for assignment.'}
                                   </span>
+                                )}
+                                {isWorkspaceAdmin && taskProject && (
+                                  <Link
+                                    className="text-button"
+                                    to={`/projects/${taskProject._id}`}
+                                  >
+                                    Manage project members
+                                  </Link>
                                 )}
                                 {hasAssigneeDraft && (
                                   <button
@@ -2278,7 +3320,69 @@ export default function DashboardPage() {
                                 )}
                               </>
                             )}
+                            <button
+                              className="text-button"
+                              type="button"
+                              aria-expanded={taskActivityOpenId === task._id}
+                              onClick={() => toggleTaskActivity(task)}
+                            >
+                              {taskActivityOpenId === task._id ? 'Hide activity' : 'Activity'}
+                            </button>
+                            <button
+                              className="text-button"
+                              type="button"
+                              aria-expanded={taskHandoverOpenId === task._id}
+                              onClick={() => setTaskHandoverOpenId((current) => (current === task._id ? '' : task._id))}
+                            >
+                              {taskHandoverOpenId === task._id ? 'Hide handovers' : 'Handovers'}
+                            </button>
                           </div>
+                          {taskHandoverOpenId === task._id && (
+                            <TaskHistoryHandoverPanel
+                              workspaceId={workspaceId}
+                              task={task}
+                              user={user}
+                              role={workspace?.role}
+                              eligibleAssignees={taskAssignees.filter(
+                                (member) => member.user.id !== String(task.assigneeId ?? ''),
+                              )}
+                            />
+                          )}
+                          {taskActivityOpenId === task._id && (
+                            <section className="task-activity-panel" aria-label={`Activity for ${task.title}`}>
+                              <h3>Task activity</h3>
+                              {taskActivityLoadingId === task._id ? (
+                                <p className="muted-copy">Loading activity…</p>
+                              ) : taskActivityErrors[task._id] ? (
+                                <p className="form-error" role="alert">{taskActivityErrors[task._id]}</p>
+                              ) : (taskActivities[task._id] ?? []).length === 0 ? (
+                                <p className="muted-copy">No activity recorded yet.</p>
+                              ) : (
+                                <ol>
+                                  {(taskActivities[task._id] ?? []).map((activity) => (
+                                    <li key={activity._id}>
+                                      <strong>{activity.action.replace(/\./g, ' ')}</strong>
+                                      <span>
+                                        {members.find((member) => member.user.id === String(activity.actorId))?.user.name
+                                          ?? 'Workspace member'}
+                                        {' · '}
+                                        {new Date(activity.createdAt).toLocaleString()}
+                                      </span>
+                                      {activity.changes && (
+                                        <ul>
+                                          {Object.entries(activity.changes).map(([field, change]) => (
+                                            <li key={field}>
+                                              {field}: {change.from ?? '—'} → {change.to ?? '—'}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ol>
+                              )}
+                            </section>
+                          )}
                         </article>
                       );
                     })}

@@ -2,7 +2,7 @@
 
 ## Scope and security posture
 
-This is a design checklist, not a penetration test or a claim that an implementation is secure. The workspace currently contains no application source to inspect. Apply mitigations in code and verify them with security-focused tests before deployment.
+This is a design checklist, not a penetration test or a claim that an implementation is secure. Apply mitigations in code and verify them with security-focused tests before deployment.
 
 ## Threats and mitigations
 
@@ -41,8 +41,11 @@ Workspace roles:
 - `super_admin`: create projects and manage workspace roles/members.
 - `owner`: manage existing projects and tasks.
 - `manager`: manage direct-report hierarchy, review assigned leave, view authorized analytics, and reassign accessible tasks only to direct employee reports (project tasks also require project membership); cannot create projects/tasks or edit task details/status.
-- `employee`: create own tasks and update tasks they created or are assigned, subject to project membership.
-- `it_admin`, `procurement`, and `finance`: reserve for future resource workflows; do not grant them until the corresponding service-level policies exist.
+- `employee`: create tasks; edit or archive tasks they created; update status on tasks they created or are assigned, subject to project membership.
+- `it_admin`: use the explicitly authorized IT review and fulfilment steps in the resource-request workflow; no task creation, editing, status, or archive actions.
+- `procurement` and `finance`: review purchase-required requests at the finance stage and record purchase orders within the resource workflow; neither role can mutate tasks or manage inventory assets/licence seats.
+
+Workspace members may read tasks only where the task service grants access (for example, as creator, assignee, or project member). A role's ability to view a task does not imply permission to mutate it. The client must hide unavailable actions, and the service must enforce the same role and resource checks.
 
 For every request:
 
@@ -53,6 +56,12 @@ For every request:
 5. Validate related references (project belongs to workspace; assignee is a member).
 
 Do not trust client-side route guards as security controls.
+
+## Workflow reliability safeguards
+
+- Idempotency keys are optional, scoped by workspace/actor/route, and bound to a hash of the body and `If-Match`; payload mismatch returns conflict. Stored response snapshots expire after 24 hours and cannot be queried through user-facing routes.
+- Outbox messages contain only generic workflow text and resource IDs; leave reasons, business justifications, and credentials are excluded. Notifications are readable/markable only by their recipient.
+- Delegations require another active manager in the same workspace, are limited to Leave or Resource Manager review, cannot overlap, expire within 90 days, and can be revoked by the original approver. Current role, membership, account status, dates, and revocation are rechecked at use time. Events retain both original approver and actual delegate.
 
 ## Input and output safeguards
 

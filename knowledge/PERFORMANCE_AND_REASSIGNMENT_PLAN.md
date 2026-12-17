@@ -28,6 +28,7 @@ Pending leave can be used to preview affected tasks, but it does not make the em
 For each affected task, first exclude candidates who:
 
 - Are not active workspace members.
+- Do not have a role permitted to work on tasks.
 - Are not members of the task's project (when the task belongs to a project).
 - Are not direct employee reports of the assigning manager; super admins and owners can review any eligible workspace member.
 - Are the current assignee.
@@ -50,7 +51,7 @@ recommendationFit = max(0, 100 - (5 * loadPoints))
 
 `openTasks` includes overdue and due-soon work; the additional terms intentionally give urgent tasks extra weight. Sort highest fit first, then fewer overdue tasks, then fewer open tasks. Return the component counts next to the fit value so the manager can understand the ordering.
 
-This is a workload-count proxy, not a probability of success or an employee performance score. Tasks are treated as equal effort, and the weights are initial policy defaults, not empirically validated thresholds. Label the result **Workload fit (estimate)**, never “best employee” or “high performer.” Managers can override the order but must choose an eligible person and confirm the reassignment.
+This is a workload-count proxy, not a probability of success or an employee performance score. Tasks are treated as equal effort, and the weights are initial policy defaults, not empirically validated thresholds. Label the result **Workload fit (estimate)**, never “best employee” or “high performer.” Managers can override the order but must choose an eligible person and confirm the reassignment. Use the user ID as a final stable tie-breaker after fit, overdue count, and open-task count.
 
 ### Future capacity-aware formula
 
@@ -133,7 +134,7 @@ Audit reads and writes by privileged administrators. Super-admin visibility is f
 
 ## API contract and implementation status
 
-The role-scoped feedback API, employee responses, and date-bounded average rating are implemented. Broader task indicators and leave-cover recommendation data remain planned. The task reassignment and leave-impact endpoints already exist; the leave-impact response still needs candidate recommendations. Use `/api/v1`, authenticate every request, verify active workspace membership, and enforce access in the service layer.
+The role-scoped feedback API, employee responses, and date-bounded average rating are implemented. Leave-cover recommendations now return eligible candidates with workload factors; the UI presents those recommendations and requires an explicit ETag-protected assignment action. Broader task indicators remain planned. Use `/api/v1`, authenticate every request, verify active workspace membership, and enforce access in the service layer.
 
 | Method and path | Purpose | Authorization |
 | --- | --- | --- |
@@ -149,7 +150,7 @@ Use pagination and bounded date ranges. Return no private leave reasons or unrel
 ## Data prerequisites and delivery order
 
 1. **Leave-cover preview:** identify affected tasks and require explicit, version-checked manager reassignment.
-2. **Workload-fit recommendations:** implement eligibility filters and the initial task-count formula; expose each factor and label the estimate.
+2. **Workload-fit recommendations (implemented):** filter candidates by active status, task-work role, hierarchy, project membership, current assignment, and approved leave; expose workload factors and label the estimate.
 3. **Feedback records (implemented):** append 1–5-rated entries, employee responses, date-bounded averages, role-scoped UI/API access, and audit events. Broader task-performance indicators remain future work.
 4. **Reliable performance indicators:** add `completedAt` and immutable task-assignment history so completion can be attributed correctly.
 5. **Capacity-aware recommendations:** add schedules, holidays, remaining effort estimates, skills, and blocker context; validate formula behavior with actual use before tuning weights.

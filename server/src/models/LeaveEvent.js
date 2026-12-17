@@ -20,6 +20,18 @@ const leaveEventSchema = new mongoose.Schema(
       required: true,
       immutable: true,
     },
+    delegatedFromId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      immutable: true,
+    },
+    delegationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ApprovalDelegation',
+      default: null,
+      immutable: true,
+    },
     action: {
       type: String,
       enum: ['created', 'submitted', 'approved', 'rejected', 'cancelled'],

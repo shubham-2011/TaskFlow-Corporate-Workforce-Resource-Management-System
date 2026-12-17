@@ -32,6 +32,10 @@ Use tools already present in the project; do not add multiple overlapping test f
 - Reset tokens are stored hashed, expire, can be consumed once, and successful reset revokes all sessions.
 - Resource requests enforce workspace visibility, requester-only draft editing, assigned-manager review, IT-only technical decisions/fulfilment, Super Admin override auditing, and self-review prevention.
 - Resource requests require ETags for edits/transitions, append history atomically, distinguish approval from fulfilment, and reject credential-like text.
+- Purchase requests keep financial approval, order recording, receipt, and fulfilment separate; receipt updates the request and purchase order transactionally.
+- Concurrent asset and licence-seat allocations allow only one winner; asset returns and seat revocations restore availability, and maintenance history is append-only.
+- Same idempotency key/payload replays one result, changed payload conflicts, outbox retries create one notification, and notification access is recipient-scoped.
+- Delegations reject self/ineligible/overlapping delegates, expire and revoke immediately, preserve the original approver, and audit the actual actor.
 
 ### CRUD and database validation
 
@@ -49,8 +53,11 @@ Use tools already present in the project; do not add multiple overlapping test f
 - Assignee must be a member of the task workspace.
 - Manager cannot create projects/tasks, edit task details/status, or archive tasks; manager can reassign only an accessible task to an active direct employee report (and project member for project tasks).
 - Reassignment and due-date changes reject an assignee on approved leave for the relevant date.
+- After manager assignment, the direct-report employee can see the task and update its status with the current ETag; the manager cannot update status, and employees cannot edit status for tasks assigned to someone else.
 - Super Admin/Owner can take back a task; task reassignment does not alter existing feedback ratings.
 - Leave-impact review does not change task ownership until an authorized manager confirms a version-checked reassignment.
+- At-risk results are workspace-scoped, exclude completed/archived tasks, classify UTC due dates consistently, and expose leave status flags without private leave reasons.
+- At-risk filters and pagination work, and loading/error/empty states are shown without performing task mutations.
 - Reassignment recommendations exclude ineligible/on-leave candidates and expose deterministic workload factors; no eligible candidate produces an explicit escalation state.
 - Feedback averages show their date range and entry count, require evidence and a 1–5 human rating per entry, and do not rank employees.
 - Managers can access feedback only for direct reports; employees can read/respond only to their own feedback; super-admin/owner feedback access is audited.

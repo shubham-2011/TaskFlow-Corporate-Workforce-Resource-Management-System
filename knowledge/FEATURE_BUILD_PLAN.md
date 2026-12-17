@@ -10,6 +10,7 @@ TaskFlow organizes work as projects containing tasks assigned to workspace membe
 
 - Route-specific dashboard, tasks, projects, team, and leave pages.
 - Project detail with task totals and assigned/completed counts by member.
+- Task and project detail editing and archiving in the UI, with role-gated controls, task filters, and a visible task activity timeline.
 - Workspace-scoped project/task APIs and project-member assignment validation.
 - ETag/`If-Match` version checks for concurrent project, task, and leave updates.
 - Task activity records for successful changes, including assignment changes.
@@ -20,15 +21,15 @@ TaskFlow organizes work as projects containing tasks assigned to workspace membe
 - Super Admin review of any pending workspace leave request as an audited override; self-approval remains forbidden.
 - Manager-confirmed task reassignment for active direct employee reports (project tasks require project membership), plus Super Admin/Owner take-back or reassignment; assignment does not happen automatically or change feedback ratings.
 - User self-service name/email updates, password changes, and SMTP-delivered one-time password-reset links.
-- Resource requests for hardware, software/licences, access, cloud, or other needs through manager review, IT review, decisions, and explicit fulfilment; no inventory or procurement automation.
-- Basic current-state task indicators and evidence-based 1–5 feedback with average ratings; workload-fit candidate ranking and historical performance analytics are not implemented yet.
+- Resource requests for hardware, software/licences, access, cloud, or other needs through manager review, IT review, decisions, and explicit fulfilment.
+- Workspace-scoped, privacy-safe at-risk queue API and dashboard view for overdue, due-soon, and visible leave-overlap task flags, with project filters and pagination.
+- Basic current-state task indicators, evidence-based 1–5 feedback with average ratings, and explainable leave-cover workload-fit recommendations are implemented; historical performance analytics are not.
 
 ### Not implemented yet
 
 - Full inventory, procurement, purchase-order, and licence allocation/return workflows.
 - Work estimates, working schedules, holidays, skills, capacity calculations, formal assignment history, and handover acknowledgements.
-- A unified at-risk queue for due-soon and overdue tasks.
-- Explainable leave-cover recommendation factors and historical performance analytics.
+- Historical performance analytics.
 - Notifications, escalation workers, approval delegation, and outbox delivery.
 
 ## Feature build list
@@ -45,6 +46,7 @@ TaskFlow organizes work as projects containing tasks assigned to workspace membe
 - Super admins create projects and manage workspace roles.
 - Super admins and owners can update/archive existing projects and manage tasks.
 - Employees can create their own tasks and update tasks they created or are assigned, subject to API rules.
+- Task handoff has no separate accept/decline state: after a manager assigns an eligible task, the employee sees it in Tasks and updates its status as work progresses; the server validates assignment/creator/admin authority and the task ETag.
 - Managers can manage reporting lines for their direct reports, view analytics, review leave assigned to them, and reassign accessible project tasks only to active direct employee reports who belong to that project.
 - Managers cannot create projects/tasks or change task details, status, or archive state. Reassignment is a narrow, explicitly authorized exception.
 - Removing a report clears only `managerId`; it does not delete the account, remove workspace membership, or revoke access.
@@ -57,7 +59,7 @@ TaskFlow organizes work as projects containing tasks assigned to workspace membe
 3. Detect overdue tasks as active tasks whose due date is before the current UTC calendar date; show due-soon tasks separately. Never silently change due dates or status.
 4. For each at-risk task, show its project, current owner, status, priority, deadline, and reason it was flagged (approved leave overlap or overdue).
 5. Suggest only active workspace members who are members of that project. Exclude the current owner and anyone unavailable during the task's relevant period. The API rejects assignment to an employee with approved leave on the task date (or today when no due date is set).
-6. Until schedules, effort estimates, and skills are implemented, present eligible candidates without claiming an accurate capacity/skill ranking. Counts of open tasks may be shown as context, not as capacity.
+6. Until schedules, effort estimates, and skills are implemented, label the open/overdue/due-soon task-count formula as a workload-fit estimate, not capacity or skill ranking.
 7. Require an authorized manager/owner to confirm reassignment. Preserve the current ETag, reject stale writes with `409`, and record the actor and old/new assignee in task activity.
 8. For high-risk work, add a handover with blockers, remaining work, next action, and replacement acknowledgement before considering the transfer complete.
 9. On return from leave, review remaining work; never automatically restore the previous assignee.
@@ -119,13 +121,86 @@ React + Axios -- HTTPS/JSON REST (/api/v1) --> Express
 
 ## Implementation sequence
 
-1. Finish and verify role boundaries, hierarchy, project/task permissions, and manager reassignment.
-2. Extend leave impact with eligible replacement candidates and the documented workload-fit factors; keep manager confirmation mandatory.
-3. Implement evidence-based feedback, employee responses, and an audited, role-scoped average rating. Broader task indicators remain future work.
-4. Add formal assignment history and completion timestamps before publishing historical completion/on-time metrics.
-5. Build the minimum resource-request lifecycle with role-separated decisions and explicit fulfilment.
-6. Add workload estimates/schedules and skill-aware recommendations; validate with real data before tuning the formula.
-7. Add outbox-backed notifications, escalation, procurement, inventory, licences, and reporting as separate later increments.
+Deliver these phases in order. Keep each phase small enough to validate independently; do not start a later phase while its data or authorization prerequisites are incomplete.
+
+### Phase 0 — reconcile scope and contracts
+
+- Correct stale status statements in the README and Markdown docs before using them as acceptance criteria. In particular, keep the implemented task reassignment, feedback, and resource-request behavior consistent across documents.
+- Agree API request/response shapes, workspace-role matrix, privacy rules, and the owner for each workflow before adding UI.
+- Keep REST as the source of truth; do not add GraphQL, Redis locks, or realtime infrastructure without a demonstrated requirement.
+
+**Exit checks:** documents distinguish implemented, partial, and planned behavior; each planned feature has an API contract, authorization rule, and testable acceptance criteria.
+
+### Phase 1 — at-risk work queue (implemented)
+
+- Add a workspace task view for overdue tasks, tasks due within seven UTC calendar days, and open tasks overlapping pending/approved leave review.
+- Show task title, project, owner, status, priority, due date, and an explicit flag reason. Never expose leave reasons in the team queue.
+- Reuse existing task and leave data; do not change ownership, status, or due dates automatically.
+- Add role-scoped filters and an empty state that distinguishes “no at-risk work” from “no access.”
+
+**Exit checks:** API tests cover UTC date boundaries and access; archived/completed tasks are excluded; leave reasons are not returned; opening the dashboard queue is read-only. Dashboard supports risk/project filters, pagination, loading/error/empty states, and a dedicated `/at-risk` route.
+
+### Phase 2 — explainable leave-cover recommendations (implemented)
+
+- Return eligible candidates with each affected task in the leave-impact response.
+- Exclude inactive users, the current assignee, non-project members, direct reports not eligible under hierarchy policy, and employees with approved leave on the task’s relevant date.
+- Initially sort eligible candidates with the documented open/overdue/due-soon workload-count heuristic. Return factor counts and label the result “Workload fit (estimate)”; if no candidate qualifies, show that explicitly.
+- Require a manager or authorized admin to confirm assignment using the existing task ETag. Preserve status and due date and record the actor and old/new assignee.
+- Do not use feedback ratings in workload-fit calculations.
+
+**Exit checks:** candidate eligibility, approved-versus-pending leave, workload factors, deterministic ordering, and empty-candidate tests pass; assignment requires an explicit ETag-protected action; recommendations never mutate assignment; task assignment still enforces leave and project membership.
+
+### Phase 3 — assignment history and handovers
+
+- Add append-only assignment records with prior/new assignee, actor, reason, task version, and timestamp. Write them transactionally with task changes and activity.
+- Add a completion timestamp and set/clear it consistently as task status changes; ensure edits, retries, and stale writes cannot create duplicate history.
+- Add a handover record for work transfers: completed work, remaining work, blockers, next action, and replacement acknowledgement.
+- Decide and document whether handover is optional or mandatory by task risk before making it a reassignment gate. Do not silently block existing task transfers without a clear UI explanation.
+- Do not fabricate historical ownership or completion data for existing tasks. Start trustworthy historical metrics from the rollout date unless reliable source records exist.
+
+**Exit checks:** transaction rollback leaves task and history consistent; concurrent updates create one valid ownership transition; handover visibility is role-scoped; completion attribution uses the assignee at completion time.
+
+### Phase 4 — contextual performance reporting
+
+- Add a bounded-period performance endpoint and employee-facing/team views using current task counts, assignment history, completion timestamps, and approved leave availability where appropriate.
+- Display each metric’s date range, numerator/denominator, and limitations. Add historical on-time rates only when assignment attribution is reliable.
+- Keep the implemented feedback workflow separate: ratings are explicit human-entered feedback averages with entry count/date range, never an automated score or employee ranking.
+- Audit privileged workspace-wide feedback reads and writes; document retention, correction, and employee-response procedures.
+
+**Exit checks:** managers see only direct reports; employees see/respond only to their own feedback; privileged access is audited; no metric uses private leave reasons or protected characteristics; historical metrics exclude unreconstructable data.
+
+### Phase 5 — capacity-aware planning
+
+- Add work schedules, holidays, task effort/remaining estimates, skills, and blocker context with explicit ownership and update rules.
+- Replace the simple workload heuristic only after inputs are populated and validated; keep skill match, capacity, deadline fit, and project familiarity visible as separate factors.
+- Handle zero availability and missing estimates as “insufficient data.” Treat all recommendations as advisory and require manager confirmation.
+
+**Exit checks:** tests cover zero/missing data, leave/schedule overlap, project eligibility, and deterministic ranking; no unverified factor is presented as fact or used as an employment score.
+
+### Phase 6 — resource inventory and procurement
+
+- Implemented tracked assets, assignment/return, append-only maintenance transitions, licence-seat allocation/revocation, finance/procurement review, purchase-order recording, receipt, and explicit fulfilment.
+- Asset and licence availability are claimed atomically with conditional MongoDB writes in transactions. Maintenance, assignment, request, purchase-order, and audit history are persisted.
+- Approval, order, receipt, and fulfilment remain separate transitions with ETag/state checks. Purchase recording is manual; no payment processor, procurement vendor, or API key is used.
+- Authorization is role-based (IT Admin for inventory, Finance/Procurement for purchase review/order, Procurement/IT for receipt); order amounts are schema-bounded and are not an external payment authorization.
+
+**Exit checks:** passed focused integration tests for concurrent asset/seat allocation, maintenance history, finance/procurement review, order, receipt, duplicate ordering, and fulfilment. Client lint and production build pass.
+
+### Phase 7 — reliable notifications and delegated approvals
+
+- Implemented a transactional outbox and retrying worker for generic in-app resource/leave notifications. Outbox and workflow events commit together; notification creation and delivery state are transactional and deduplicated.
+- Implemented persistent idempotency keys for leave, resource-request, inventory, and delegation POST commands. Request-hash mismatch conflicts; response snapshots expire after 24 hours.
+- Implemented scoped, time-limited delegation for manager leave and resource-manager approvals. Only active workspace managers are eligible; periods cannot overlap, expire within 90 days, and can be revoked. Event history preserves original approver, delegate actor, and delegation ID.
+- Finance/Procurement approvals are intentionally not individually delegated because the current workflow has a shared role queue, not a designated finance approver. Email and SSE remain disabled; the UI polls and REST remains authoritative. No Redis lock or external key is used.
+
+**Exit checks:** passed focused tests for same-key replay/hash conflict, outbox retry without duplicate notification, recipient-scoped reads, delegation eligibility/overlap/expiry/revocation, and actual-actor auditing.
+
+### Release gate for every phase
+
+- Add focused API authorization, validation, concurrency, privacy, and regression tests before UI release.
+- Run the smallest relevant test suite, client lint, production build, and `git diff --check`.
+- Update the relevant API, database, security, roadmap, and testing Markdown in the same change.
+- Demonstrate the user workflow end-to-end and state known limitations; do not mark a feature implemented because only its screen or endpoint exists.
 
 ## Acceptance checks
 
@@ -136,5 +211,9 @@ React + Axios -- HTTPS/JSON REST (/api/v1) --> Express
 - Candidate suggestions display the documented factors and never imply capacity/skill certainty when schedule/estimate/skill data is missing.
 - Feedback ratings show the average, entry count, and period; no automated score or employee ranking is produced.
 - Taking back or reassigning a task does not change a feedback rating; any rating update is a separate evidence-based feedback action.
+- Historical completion and ownership metrics use assignment history and completion timestamps, not the current assignee alone.
+- Handovers preserve blockers, remaining work, next action, and replacement acknowledgement according to the agreed risk policy.
+- Inventory allocation is atomic, and procurement approval remains distinct from order, receipt, and fulfilment.
+- Notifications and approval delegation are repeat-safe, scoped, and audited.
 - Resource approvals and fulfilment are distinct transitions with role checks and an auditable history.
 - Dashboard and project totals are derived from authorized live data, not mock values.

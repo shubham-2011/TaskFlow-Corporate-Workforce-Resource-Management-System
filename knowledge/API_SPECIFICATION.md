@@ -125,10 +125,12 @@ All project paths are scoped under workspace so access checks are unambiguous.
 | `POST /workspaces/:workspaceId/tasks` | `{projectId?,title,description?,assigneeId?,priority?,dueDate?}` | `201 {data:task}` with `ETag` | Super admin, owner, or employee; managers cannot create tasks. Assignee must be active and, for project tasks, a project member |
 | `GET /workspaces/:workspaceId/tasks` | `projectId?,assigneeId?,status?,priority?,dueBefore?,dueAfter?,sortBy?,sortOrder?,page?,limit?` | Paginated task list | Member; allowlisted filters, bounded `limit`; `400`, `401`, `403`, `404` |
 | `GET /workspaces/:workspaceId/tasks/:taskId` | None | `{data:task}` with `ETag` | Authorized workspace/project member, creator, assignee, or manager |
-| `PATCH /workspaces/:workspaceId/tasks/:taskId` | Allowlisted patch body and resource ETag in `If-Match` | `{data:task}`; version increments and response includes updated `ETag` | Super admin/owner or task creator; managers cannot edit task details. Stale version returns `409`, missing precondition `428` |
-| `PATCH /workspaces/:workspaceId/tasks/:taskId/status` | `{status}` and `If-Match` | Updated task with ETag | Super admin/owner, task creator, or assignee; managers cannot change status |
+| `PATCH /workspaces/:workspaceId/tasks/:taskId` | Allowlisted patch body and resource ETag in `If-Match` | `{data:task}`; version increments and response includes updated `ETag` | Super admin/owner or employee task creator; managers and resource-only roles cannot edit task details. Stale version returns `409`, missing precondition `428` |
+| `PATCH /workspaces/:workspaceId/tasks/:taskId/status` | `{status}` and `If-Match` | Updated task with ETag | Super admin/owner or employee task creator/assignee; managers and resource-only roles cannot change status |
 | `PATCH /workspaces/:workspaceId/tasks/:taskId/assignee` | `{assigneeId}` and `If-Match` | Updated task with ETag | Super admin/owner: eligible active workspace/project member; manager: eligible active direct employee report (and project member for project tasks); target must not be on approved leave for the task date |
-| `DELETE /workspaces/:workspaceId/tasks/:taskId` | `If-Match` header; no body | `204`; set `archivedAt` and hide from default lists | Super admin/owner or task creator; managers cannot archive tasks. Stale version returns `409`, missing precondition `428` |
+| `DELETE /workspaces/:workspaceId/tasks/:taskId` | `If-Match` header; no body | `204`; set `archivedAt` and hide from default lists | Super admin/owner or employee task creator; managers and resource-only roles cannot archive tasks. Stale version returns `409`, missing precondition `428` |
+
+Task handoff uses the existing task states; there is no separate accept/decline action. Once assigned, an employee can find the task in their workspace task list and move it through `todo`, `in_progress`, and `completed`. The server allows status changes by the assigned employee, employee task creator, or super admin/owner; managers can reassign eligible tasks but cannot change status. The UI shows a status control only to an authorized actor and otherwise displays the current status read-only. Reassignment never changes status automatically.
 
 The server returns a strong `ETag` for an individual task or project, derived from its type, identity, and version (for example `"task-<id>-v4"`). The client sends that exact value in `If-Match` when editing or archiving. The stored `version` remains server-managed; the client never sends a `version` field in a JSON body. A stale precondition returns `409 TASK_VERSION_CONFLICT` or `409 PROJECT_VERSION_CONFLICT`. A conventional HTTP conditional request often uses `412 Precondition Failed`; this API deliberately standardizes on `409` for the required conflict behavior.
 
@@ -180,7 +182,7 @@ Activity is read-only to ordinary clients; service writes it from successful dom
 | `POST /workspaces/:workspaceId/leave-requests/:requestId/approve` | `If-Match`, optional `{reason}` | Approved request | Assigned active manager or Super Admin override; self-approval is forbidden |
 | `POST /workspaces/:workspaceId/leave-requests/:requestId/reject` | `If-Match`, mandatory `{reason}` | Rejected request | Assigned active manager or Super Admin override |
 | `POST /workspaces/:workspaceId/leave-requests/:requestId/cancel` | `If-Match` | Cancelled draft/pending request | Requester only; approved leave needs a separate policy |
-| `GET /workspaces/:workspaceId/leave-requests/:requestId/impact` | None | Open assigned tasks due during leave; planned response extension includes eligible replacement candidates and workload-fit factors | Requester, assigned approver, or Super Admin for a pending request; private reasons are excluded; recommendations require manager confirmation |
+| `GET /workspaces/:workspaceId/leave-requests/:requestId/impact` | None | Open assigned tasks due during leave with eligible replacement candidates and workload-fit factors | Requester, assigned approver, or Super Admin for a pending request; private reasons are excluded; recommendations require manager confirmation |
 | `GET /workspaces/:workspaceId/leave-requests/:requestId/events` | None | Bounded server-generated history | Requester, assigned approver, or Super Admin for a pending request |
 
 Leave dates are UTC calendar dates. `half_day` requires one date and a morning/afternoon period. Leave balances, schedules, holidays, task reassignment, handover, and delegated approvals are not yet implemented.
@@ -195,8 +197,11 @@ Leave dates are UTC calendar dates. `half_day` requires one date and a morning/a
 | `GET /workspaces/:workspaceId/members` | Pagination if needed | `200 {data:[{user,role,managerId,jobTitle,joinedAt}]}` | Workspace member; user projection includes `id`, `name`, `email`, and `active` |
 | `PATCH /workspaces/:workspaceId/members/:userId` | Allowlisted `{role?,managerId?,jobTitle?}` | `200 {data:{workspaceId,userId,role,managerId,jobTitle}}` | Super admin may manage roles and hierarchy. A manager may change only a direct employee report's hierarchy/job title and cannot change workspace roles; cycles are rejected and role demotion is blocked while direct reports remain |
 | `GET /workspaces/:workspaceId/dashboard/summary` | None | Real counts for assigned tasks/projects or workspace tasks by role | Workspace member; counts exclude archived tasks; `401`, `403`, `404` |
+| `GET /workspaces/:workspaceId/at-risk` | `riskType?` (`overdue`, `due_soon`, `leave_overlap`), `projectId?`, `assigneeId?`, `page?`, `limit?` (max 100) | `{data:[{_id,title,status,priority,dueDate,projectId,projectName,assigneeId,assigneeName,version,riskReasons}],pagination,window}` | Workspace member; non-admin results limited to tasks they created, are assigned, or can access through a project membership; excludes completed/archived tasks; visible leave overlap is provided as status flags only, never private reasons |
 | `GET /users/me` | None | `200 {data:{user}}` | Authenticated user only; `401` |
 | `PATCH /users/me` | Allowlisted `{name?}` | `200 {data:{user}}` | Authenticated user; `400`, `401` |
+
+The at-risk queue uses UTC calendar days: overdue means before today, and due-soon means today through six days from today. With no `riskType`, all three risk categories are included. `riskReasons` may contain `overdue`, `due_soon`, `pending_leave_overlap`, and/or `approved_leave_overlap`. Leave reasons and unrelated leave details are never returned. Listing at-risk tasks is read-only and does not change task ownership or status.
 
 New-account invitations are not emailed because no email provider is configured. The super admin receives a single-use setup link valid for seven days and must share it privately. Only a SHA-256 hash of the random invitation token is stored; the link response is marked `Cache-Control: no-store`. Re-submitting the same pending email rotates the token and invalidates the previous link. Existing registered accounts are linked immediately without changing their profile name or password.
 
@@ -221,21 +226,39 @@ Invitation email delivery, invitation listing/revocation, workspace creation, an
 
 | Method / path | Request | Success | Authorization and errors |
 | --- | --- | --- | --- |
-| `POST /workspaces/:workspaceId/resource-requests` | Category, description, quantity, business justification, optional needed-by/project/task | `201` draft with ETag and `Location` | Workspace member; credentials are rejected |
+| `POST /workspaces/:workspaceId/resource-requests` | Category (`hardware`, `software`, `access`, `cloud`, `other`), description, quantity, business justification, optional needed-by/project/task | `201` draft with ETag and `Location` | Workspace member; employees may link only tasks they created or are assigned; credentials are rejected |
 | `GET /workspaces/:workspaceId/resource-requests` | `status?,category?,page?,limit?` | Paginated requests visible to caller | Requester; assigned manager stage; IT review/fulfilment queue; Super Admin/owner oversight |
 | `GET /workspaces/:workspaceId/resource-requests/:id` | None | Request with ETag | Same role-scoped access as list; concealed with `404` otherwise |
 | `PATCH /workspaces/:workspaceId/resource-requests/:id` | Allowlisted request details and `If-Match` | Updated request and ETag | Requester, only while draft or needs information |
 | `POST /workspaces/:workspaceId/resource-requests/:id/submissions` | `If-Match` | Submitted or resumed at required review stage | Requester; requires assigned manager unless Super Admin |
-| `POST /workspaces/:workspaceId/resource-requests/:id/decisions` | `{decision,comment?}` and `If-Match` | Updated request and ETag | Assigned manager or IT Administrator for current stage; Super Admin override is audited; self-decision forbidden |
+| `POST /workspaces/:workspaceId/resource-requests/:id/decisions` | `{decision,comment?}` and `If-Match` | Updated request and ETag | Assigned manager, IT Administrator, or Finance/Procurement at the matching stage; Super Admin override is audited; self-decision forbidden |
+| `POST /workspaces/:workspaceId/resource-requests/:id/orders` | `{vendor,amount,orderReference?}` and `If-Match` | Ordered request and ETag | Finance, Procurement, or Super Admin after purchase approval; order is separate from approval |
+| `POST /workspaces/:workspaceId/resource-requests/:id/receipts` | `{notes?}` and `If-Match` | Received request and ETag | Procurement, IT Administrator, or Super Admin; updates purchase order and request transactionally |
 | `POST /workspaces/:workspaceId/resource-requests/:id/cancellations` | `If-Match` | Cancelled request and ETag | Requester, only before decision/fulfilment |
 | `POST /workspaces/:workspaceId/resource-requests/:id/fulfillments` | `{details?}` and `If-Match` | Fulfilled request and ETag | IT Administrator or Super Admin, only after approval; self-fulfilment forbidden |
 | `GET /workspaces/:workspaceId/resource-requests/:id/events` | None | Ordered append-only history | Same role-scoped access as request detail |
 
-Use workflow commands for submit/decision/cancel/fulfilment. Do not expose a status patch or treat approval as fulfilment. Procurement, finance review, inventory, and licence allocation remain deferred; see [RESOURCE_MANAGEMENT_API.md](./RESOURCE_MANAGEMENT_API.md).
+Inventory and licence endpoints support atomic allocation, return/revocation, and maintenance history. See [RESOURCE_MANAGEMENT_API.md](./RESOURCE_MANAGEMENT_API.md) for role scope and transitions. Do not expose a status patch or treat approval as ordering, receipt, or fulfilment.
+
+## Notifications and approval delegation
+
+| Method / path | Request | Authorization and behavior |
+| --- | --- | --- |
+| `GET /workspaces/:workspaceId/notifications` | None | Authenticated workspace member; returns only the caller's notifications, newest first |
+| `POST /workspaces/:workspaceId/notifications/:notificationId/read` | Empty body | Marks only the caller's notification read; repeated calls are safe |
+| `GET /workspaces/:workspaceId/approval-delegations` | None | Manager; lists delegations created by or assigned to the caller |
+| `POST /workspaces/:workspaceId/approval-delegations` | `{delegateId,scope,startsAt,endsAt}` | Manager; delegates only Leave or Resource Manager review to another active workspace manager; ETag not required |
+| `POST /workspaces/:workspaceId/approval-delegations/:delegationId/revocations` | Empty body | Original delegator; revocation immediately removes delegated access |
+
+Delegations cannot overlap for the same manager/scope and last at most 90 days. The original approver remains assigned; event history records the actual actor and delegation source. Finance/Procurement use a shared review queue and do not support individual delegation.
+
+The transactional outbox creates generic in-app notifications for leave and resource-request workflow events. The worker retries delivery without repeating workflow transitions; clients poll every 30 seconds. No email, SSE, external notification provider, or API key is required.
+
+Leave, resource request, inventory, and approval-delegation workflow POST commands accept an optional `Idempotency-Key`. The key is scoped to the authenticated actor, workspace, and route; identical request hashes replay the stored result for 24 hours, while changed body or `If-Match` returns `409`.
 
 ## Performance indicators and feedback
 
-Evidence-based feedback, employee responses, and average human-entered ratings are implemented. Historical productivity indicators and leave-cover recommendations remain planned. See [PERFORMANCE_AND_REASSIGNMENT_PLAN.md](./PERFORMANCE_AND_REASSIGNMENT_PLAN.md) for the role matrix, rating guardrails, recommendation formula, privacy rules, and tests.
+Evidence-based feedback, employee responses, average human-entered ratings, and leave-cover recommendations are implemented. Historical productivity indicators remain planned. See [PERFORMANCE_AND_REASSIGNMENT_PLAN.md](./PERFORMANCE_AND_REASSIGNMENT_PLAN.md) for the role matrix, rating guardrails, recommendation formula, privacy rules, and tests.
 
 | Method / path | Purpose | Authorization |
 | --- | --- | --- |

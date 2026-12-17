@@ -104,6 +104,9 @@ export async function updateTaskAssigneeController(req, res, next) {
       role: req.membership.role,
       ifMatch: req.get('If-Match'),
       assigneeId: req.validatedBody.assigneeId,
+      reason: req.validatedBody.reason,
+      requireHandover: req.validatedBody.requireHandover,
+      handover: req.validatedBody.handover,
     });
     setVersionEtag(res, 'task', task._id, task.version);
     return res.json({ data: task });

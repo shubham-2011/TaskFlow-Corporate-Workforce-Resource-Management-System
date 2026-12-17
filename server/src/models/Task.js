@@ -23,6 +23,13 @@ const taskSchema = new mongoose.Schema(
     },
     assigneeId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     dueDate: { type: Date, default: null },
+    estimateHours: { type: Number, min: 0, max: 1000, default: null },
+    remainingEstimateHours: { type: Number, min: 0, max: 1000, default: null },
+    requiredSkills: { type: [String], default: [] },
+    isBlocked: { type: Boolean, default: false },
+    blockerReason: { type: String, trim: true, maxlength: 500, default: '' },
+    completedAt: { type: Date, default: null },
+    completedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

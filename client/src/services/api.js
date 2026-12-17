@@ -9,6 +9,15 @@ export const api = axios.create({
 let csrfToken = '';
 let csrfPromise;
 let refreshPromise;
+const pendingIdempotencyKeys = new Map();
+
+function createIdempotencyKey() {
+  return crypto.randomUUID();
+}
+
+function idempotencyCacheKey(config) {
+  return `${config.method}:${config.url}:${JSON.stringify(config.data ?? null)}`;
+}
 
 export function initializeCsrf(force = false) {
   if (force) csrfToken = '';
@@ -36,6 +45,21 @@ export function refreshSession() {
 
 api.interceptors.request.use((config) => {
   const method = (config.method ?? 'get').toLowerCase();
+  if (method === 'post' && config.url?.startsWith('/workspaces/')) {
+    const cacheKey = idempotencyCacheKey(config);
+    if (!config.headers.get('Idempotency-Key')) {
+      let key = pendingIdempotencyKeys.get(cacheKey);
+      if (!key) {
+        key = createIdempotencyKey();
+        pendingIdempotencyKeys.set(cacheKey, key);
+        if (pendingIdempotencyKeys.size > 1000) {
+          pendingIdempotencyKeys.delete(pendingIdempotencyKeys.keys().next().value);
+        }
+      }
+      config.headers.set('Idempotency-Key', key);
+      config._idempotencyCacheKey = cacheKey;
+    }
+  }
   if (!['get', 'head', 'options'].includes(method)) {
     if (!csrfToken) {
       return initializeCsrf().then(() => {
@@ -49,7 +73,12 @@ api.interceptors.request.use((config) => {
 });
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    if (response.config?._idempotencyCacheKey) {
+      pendingIdempotencyKeys.delete(response.config._idempotencyCacheKey);
+    }
+    return response;
+  },
   async (error) => {
     const config = error.config;
     const code = error.response?.data?.error?.code;
@@ -58,6 +87,9 @@ api.interceptors.response.use(
       await initializeCsrf(true);
       config.headers.set('X-CSRF-Token', csrfToken);
       return api.request(config);
+    }
+    if (error.response && config?._idempotencyCacheKey) {
+      pendingIdempotencyKeys.delete(config._idempotencyCacheKey);
     }
     return Promise.reject(error);
   },

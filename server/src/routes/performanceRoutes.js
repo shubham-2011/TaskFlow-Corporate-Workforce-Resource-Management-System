@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createMemberFeedbackController,
+  getPerformanceIndicatorsController,
   listMemberFeedbackController,
   respondToFeedbackController,
 } from '../controllers/performanceController.js';
@@ -10,9 +11,17 @@ import {
   createFeedbackSchema,
   feedbackQuerySchema,
   feedbackResponseSchema,
+  performanceQuerySchema,
 } from '../schemas/performanceSchemas.js';
 
 const router = Router({ mergeParams: true });
+
+router.get(
+  '/performance',
+  requireWorkspaceRole(),
+  validateQuery(performanceQuerySchema),
+  getPerformanceIndicatorsController,
+);
 
 router.get(
   '/members/:memberId/feedback',

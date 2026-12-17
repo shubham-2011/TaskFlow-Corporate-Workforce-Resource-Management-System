@@ -426,6 +426,10 @@ function AppRoutes() {
         element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
       />
       <Route
+        path="/at-risk"
+        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
+      />
+      <Route
         path="/projects"
         element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
       />
@@ -435,6 +439,10 @@ function AppRoutes() {
       />
       <Route
         path="/team"
+        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
+      />
+      <Route
+        path="/capacity"
         element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
       />
       <Route

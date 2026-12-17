@@ -19,6 +19,8 @@ const requestFields = {
   neededBy: dateOnly.optional().nullable(),
   projectId: objectId.optional().nullable(),
   taskId: objectId.optional().nullable(),
+  requiresPurchase: z.boolean().optional().default(false),
+  estimatedCost: z.coerce.number().min(0).max(10000000).nullable().optional().default(null),
 };
 
 function rejectSecrets(data, context) {
@@ -35,7 +37,9 @@ function rejectSecrets(data, context) {
 
 export const createResourceRequestSchema = z
   .object(requestFields)
-  .superRefine(rejectSecrets);
+  .superRefine((data, context) => {
+    rejectSecrets(data, context);
+  });
 
 export const updateResourceRequestSchema = z
   .object({
@@ -46,20 +50,26 @@ export const updateResourceRequestSchema = z
     neededBy: requestFields.neededBy,
     projectId: requestFields.projectId,
     taskId: requestFields.taskId,
+    requiresPurchase: z.boolean().optional(),
+    estimatedCost: z.coerce.number().min(0).max(10000000).nullable().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'At least one field is required',
   })
-  .superRefine(rejectSecrets);
+  .superRefine((data, context) => {
+    rejectSecrets(data, context);
+  });
 
 export const listResourceRequestsQuerySchema = z.object({
   status: z.enum([
     'draft',
     'manager_review',
     'it_review',
+    'finance_review',
     'needs_information',
     'rejected',
     'approved',
+    'ordered',
     'fulfilled',
     'cancelled',
   ]).optional(),
@@ -97,6 +107,36 @@ export const resourceFulfillmentSchema = z
       context.addIssue({
         code: 'custom',
         path: ['details'],
+        message: 'Do not include passwords, API keys, tokens, or other credentials',
+      });
+    }
+  });
+
+export const resourceOrderSchema = z
+  .object({
+    vendor: text.min(2).max(160),
+    amount: z.coerce.number().min(0).max(10000000),
+    orderReference: text.max(120).optional().default(''),
+  })
+  .superRefine((data, context) => {
+    if (includesSecret(data.vendor) || includesSecret(data.orderReference)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['vendor'],
+        message: 'Do not include passwords, API keys, tokens, or other credentials',
+      });
+    }
+  });
+
+export const resourceReceiptSchema = z
+  .object({
+    notes: text.max(500).optional().default(''),
+  })
+  .superRefine((data, context) => {
+    if (includesSecret(data.notes)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['notes'],
         message: 'Do not include passwords, API keys, tokens, or other credentials',
       });
     }

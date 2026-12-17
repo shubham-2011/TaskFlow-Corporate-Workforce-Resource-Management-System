@@ -49,9 +49,11 @@ Roles must be checked by the API on every call. Do not trust a role supplied in 
 
 Use workspace-scoped memberships and permissions. A person may have multiple permissions in a workspace; do not assume one global `user.role` can safely represent every company's organization.
 
+An optional related task is visible to an employee requester only when they created it or are assigned to it. Managers and workspace administrators may relate requests to tasks in their workspace; resource-only roles cannot link tasks. The UI filters the selector, and the API independently enforces the same rule so clients cannot submit an unrelated task ID.
+
 ## HTTP methods and endpoints
 
-All paths below are under `/api/v1`. Resource-request routes are scoped to a workspace. Apply authentication and membership checks except where explicitly public. The implemented MVP covers employee requests, manager review, IT review, decisions, and explicit fulfilment; procurement, finance, full inventory, notifications, and integrations remain deferred.
+All paths below are under `/api/v1`. Resource-request and inventory routes are scoped to a workspace. Apply authentication, membership, and role checks on every call. The current workflow includes manager/IT/finance-procurement review, tracked asset and licence allocation, purchase orders, receipt, explicit fulfilment, and in-app workflow notifications. Email and external procurement integrations remain deferred.
 
 ### Resource requests
 
@@ -62,35 +64,43 @@ All paths below are under `/api/v1`. Resource-request routes are scoped to a wor
 | `GET /workspaces/:workspaceId/resource-requests/:requestId` | Employee/reviewer | Read permitted request and its current stage |
 | `PATCH /workspaces/:workspaceId/resource-requests/:requestId` | Request owner | Edit allowed fields only while `DRAFT` or `NEEDS_INFORMATION`; never patch status directly |
 | `POST /workspaces/:workspaceId/resource-requests/:requestId/submissions` | Request owner | Submit a draft or resubmit requested information; server validates required fields and advances workflow |
-| `POST /workspaces/:workspaceId/resource-requests/:requestId/decisions` | Assigned Manager or IT Administrator according to stage | Append an approval decision and advance/reject/request information; stage and actor role are derived and verified by server |
+| `POST /workspaces/:workspaceId/resource-requests/:requestId/decisions` | Assigned Manager, IT Administrator, Finance/Procurement, or Super Admin override according to stage | Append a decision and advance/reject/request information; stage and actor role are derived and verified by server |
 | `POST /workspaces/:workspaceId/resource-requests/:requestId/cancellations` | Request owner, if eligible | Cancel while still in an allowed pre-fulfilment state; retain history |
 | `POST /workspaces/:workspaceId/resource-requests/:requestId/fulfillments` | IT Administrator | Record manual provisioning and transition to `FULFILLED` |
 
-Implemented states are `draft`, `manager_review`, `it_review`, `needs_information`, `rejected`, `approved`, `fulfilled`, and `cancelled`. Manager approval advances to IT review; approval is not fulfilment. Rejection and information requests require a comment. A workspace Super Admin can review and decide as an audited override but cannot decide their own request. Only the requester can edit/cancel eligible requests, and every edit/action requires the current resource ETag.
+Implemented states are `draft`, `manager_review`, `it_review`, `finance_review`, `needs_information`, `rejected`, `approved`, `ordered`, `fulfilled`, and `cancelled`. Manager approval advances to IT review; purchase-required IT approval advances to finance/procurement review. Approval is not ordering or fulfilment. Rejection and information requests require a comment. A workspace Super Admin can review and decide as an audited override but cannot decide their own request. Only the requester can edit/cancel eligible requests, and every edit/action requires the current resource ETag.
 
 The decision endpoint creates an immutable decision record. Do not expose `PATCH {status:"APPROVED"}` as a shortcut; that would bypass stage/role rules and make the audit trail unreliable.
 
-### Inventory and assignments (full vision; defer most for assessment)
+### Inventory and assignments
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /workspaces/:workspaceId/resources` | IT/authorized users list inventory with category and availability filters |
-| `POST /workspaces/:workspaceId/resources` | IT creates an inventory item |
-| `GET /workspaces/:workspaceId/resources/:resourceId` | Read authorized inventory details |
-| `PATCH /workspaces/:workspaceId/resources/:resourceId` | Update allowed inventory fields/availability |
-| `POST /workspaces/:workspaceId/resources/:resourceId/assignments` | Assign an available tracked resource to an employee |
-| `POST /workspaces/:workspaceId/assignments/:assignmentId/returns` | Record a returned asset and make it available if appropriate |
+| `GET /workspaces/:workspaceId/resources` | List visible assets; employees see only assets assigned to them, IT/Admin/Owner/Finance/Procurement see workspace inventory |
+| `POST /workspaces/:workspaceId/resources` | IT Admin or Super Admin creates a tracked asset |
+| `PATCH /workspaces/:workspaceId/resources/:assetId` | Version-checked asset update, including maintenance state transitions |
+| `POST /workspaces/:workspaceId/resources/:assetId/assignments` | Atomically assign an available asset; requires the current asset ETag |
+| `POST /workspaces/:workspaceId/assignments/:assignmentId/returns` | Record a return and set the next asset state |
+| `GET /workspaces/:workspaceId/licences` | List licence capacity and role-visible active assignments; employees see only licences assigned to them |
+| `POST /workspaces/:workspaceId/licences` | IT Admin or Super Admin creates a licence with a finite seat count |
+| `POST /workspaces/:workspaceId/licences/:licenceId/assignments` | Atomically allocate an available seat; requires the current licence ETag |
+| `POST /workspaces/:workspaceId/licence-assignments/:assignmentId/revocations` | Revoke a seat and return it to available capacity |
+| `GET /workspaces/:workspaceId/purchase-orders` | Finance, Procurement, IT, Owner, or Super Admin lists workspace orders |
 
-Do not build a complete procurement/inventory system in this MVP. The fulfiller records a short manual fulfilment note in the append-only request history. Add inventory and asset-return APIs only after this request lifecycle is complete.
+Asset/seat availability is claimed with a conditional MongoDB write in a transaction; history and audit records commit with the allocation. Asset maintenance transitions create append-only history. Retired assets cannot return to service. Inventory operations are manual; they do not call a vendor, payment processor, or external procurement system.
 
-### Notifications (optional)
+### Procurement workflow
+
+The requester may mark a resource request as requiring purchase and optionally provide an estimated cost. Manager approval advances it to IT review; IT approval advances purchase requests to `finance_review`. Finance or Procurement can approve/reject/request information at that stage. Approval does not place an order. Finance or Procurement separately records a vendor, amount, and optional order reference; only then does the request become `ordered`. Procurement/IT records receipt, after which IT records fulfilment. Each transition is ETag-checked and stored in the append-only request event history. Receipt also updates the linked purchase-order record in the same transaction.
+
+### Notifications
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /workspaces/:workspaceId/notifications` | List notifications visible to the caller |
-| `PATCH /workspaces/:workspaceId/notifications/:notificationId` | Mark a notification read; accept only the `readAt` action |
+| `POST /workspaces/:workspaceId/notifications/:notificationId/read` | Mark the caller's notification read; repeated calls are safe |
 
-Do not store API subscription secrets, passwords, cloud keys, or access tokens in requests, decisions, fulfilments, or notifications. Provision credentials using an approved secrets-management service outside TaskFlow.
+An in-app notification is created by a transactional outbox for resource and leave workflow events. The worker retries delivery and uses the outbox ID as a unique notification key. Notifications contain generic change text and a resource reference, never leave reasons, business justifications, passwords, API keys, or access tokens. Delivery is polled by the client; email and SSE are not enabled.
 
 ## Why POST is used for workflow actions
 
@@ -126,13 +136,14 @@ stateDiagram-v2
     IT_REVIEW --> FINANCE_REVIEW: purchase required
     IT_REVIEW --> NEEDS_INFORMATION: IT asks
     IT_REVIEW --> REJECTED: IT rejects with reason
-    FINANCE_REVIEW --> ORDERED: purchase approved and recorded
+    FINANCE_REVIEW --> APPROVED: purchase approved
+    APPROVED --> ORDERED: order explicitly recorded
     FINANCE_REVIEW --> REJECTED: finance rejects with reason
     NEEDS_INFORMATION --> MANAGER_REVIEW: employee resubmits
     NEEDS_INFORMATION --> IT_REVIEW: employee resubmits
     NEEDS_INFORMATION --> FINANCE_REVIEW: employee resubmits
-    APPROVED --> FULFILLED: resource provisioned
-    ORDERED --> FULFILLED: purchase received and provisioned
+    ORDERED --> APPROVED: purchase received
+    APPROVED --> FULFILLED: no purchase or received and provisioned
     DRAFT --> CANCELLED: employee cancels
     SUBMITTED --> CANCELLED: employee cancels if not yet reviewed
 ```
@@ -141,20 +152,22 @@ Store the stage that requested more information (for example `resumeStage`) so r
 
 **Important distinction:** `APPROVED` means the request is authorized; it does not mean an item was purchased or assigned. `ORDERED` and `FULFILLED` are operational fulfilment states, not approval decisions.
 
-For a strict MVP, simplify the path to `DRAFT → SUBMITTED → MANAGER_REVIEW → IT_REVIEW → APPROVED → FULFILLED`, with `NEEDS_INFORMATION`, `REJECTED`, and eligible `CANCELLED` branches. Enable Finance/Procurement review only when a purchase is part of the demo.
+For requests without a purchase, the path is `DRAFT → MANAGER_REVIEW → IT_REVIEW → APPROVED → FULFILLED`. For purchase requests, `finance_review`, an explicit order, receipt, and fulfilment remain separate. After receipt, `approved` means authorized and received, not yet provisioned; `receivedAt` distinguishes it from an approved request awaiting an order.
 
 ## Data written by API actions
 
-- `resourceRequests`: current request details, version, and workflow status.
-- `resourceRequestEvents`: append-only actor, role, stage, decision/action, comment, timestamp, and override flag; status updates and event inserts occur in one MongoDB transaction.
-- `resources` / `resourceAssignments`: full vision; keep separate from approval records.
+- `resourceRequests`: current request details, purchase requirement/cost, version, workflow status, and order/receipt references.
+- `resourceRequestEvents`: append-only actor, role, stage, decision/action (including order/receipt), comment, timestamp, and override flag; status updates and event inserts occur in one MongoDB transaction.
+- `assets` / `assetAssignments` / `assetMaintenanceEvents`: tracked asset state, assignment periods, and append-only maintenance transitions.
+- `softwareLicences` / `licenceAssignments`: seat capacity and assignment/revocation history.
+- `purchaseOrders`: vendor, amount, order reference, ordered/received actors and timestamps; receipt is transactionally linked to the request.
 
 Write current status and its decision record consistently. Prefer a MongoDB transaction when both are separate documents and atomicity is promised. MongoDB transactions require a replica-set or sharded deployment; verify the chosen local/test database supports them.
 
 ## API response and error behavior
 
 - `GET`: `200`; do not return data outside caller's workspace/role scope.
-- Create request/decision/order/fulfilment: `201` with created record and `Location` where appropriate.
+- Create request: `201` with `Location`; decisions, orders, receipt, and fulfilment return `200` with the updated request.
 - Edit draft: `200`.
 - Cancel/delete action with no representation: `204` only when there is no response body; prefer `200` if returning updated request state.
 - Invalid fields or illegal transition: `400` (or consistently selected `422`).
@@ -175,7 +188,9 @@ Never silently accept an invalid transition or return success when the actor lac
 6. Return only fields visible to the caller.
 7. Record request IDs in operational logs but never log credentials or API keys.
 
-For repeated action submissions, enforce a state precondition and unique decision policy. A full idempotency-key service is optional; do not use in-memory deduplication for business-critical requests.
+Workflow POST commands accept an optional `Idempotency-Key`. The persistent key is scoped to the authenticated actor, workspace, and route; the request hash includes the body and `If-Match`. An identical completed request replays its response, while a different payload returns `409`. Keys and response snapshots expire after 24 hours; state and ETag checks remain authoritative.
+
+Approval delegation is limited to the Leave and Resource Manager review scopes. A manager can delegate only to another active workspace manager, for a non-overlapping period of at most 90 days. The original approver remains on the request; events retain both the delegate actor and original approver. Finance/Procurement review is a shared role queue rather than an individually assigned approval, so it is not delegable.
 
 ## Testing the resource API
 
