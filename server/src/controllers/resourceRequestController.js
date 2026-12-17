@@ -90,6 +90,7 @@ export async function submitResourceRequestController(req, res, next) {
       userId: req.auth.userId,
       actorRole: req.membership.role,
       ifMatch: req.get('If-Match'),
+      responseMessage: req.validatedBody.responseMessage,
     });
     setVersionEtag(res, 'resource', request._id, request.version);
     return res.json({ data: request });

@@ -341,7 +341,14 @@ export async function updateResourceRequest({
   });
 }
 
-export async function submitResourceRequest({ workspaceId, requestId, userId, actorRole, ifMatch }) {
+export async function submitResourceRequest({
+  workspaceId,
+  requestId,
+  userId,
+  actorRole,
+  ifMatch,
+  responseMessage = '',
+}) {
   const version = parseIfMatch(ifMatch, 'resource', requestId);
   return withTransaction(async (session) => {
     const current = await ResourceRequest.findOne({ _id: requestId, workspaceId }).session(session);
@@ -391,6 +398,7 @@ export async function submitResourceRequest({ workspaceId, requestId, userId, ac
       actorRole,
       action: current.status === 'needs_information' ? 'information_submitted' : 'submitted',
       stage: status,
+      comment: current.status === 'needs_information' ? responseMessage : '',
     });
     await writeAudit(session, userId, workspaceId, 'resource_request.submitted');
     return updated;

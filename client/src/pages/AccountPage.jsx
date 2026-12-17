@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import PageHeader from '../components/PageHeader';
 import { api } from '../services/api';
 
 function requestMessage(error) {
@@ -8,7 +8,7 @@ function requestMessage(error) {
 }
 
 export default function AccountPage() {
-  const { user, updateUser, logout } = useAuth();
+  const { user, updateUser } = useAuth();
   const [profile, setProfile] = useState({
     name: user?.name ?? '',
     email: user?.email ?? '',
@@ -62,23 +62,18 @@ export default function AccountPage() {
     }
   }
 
-  async function signOut() {
-    await logout();
-  }
-
   return (
-    <main className="account-page">
-      <header className="account-header">
-        <Link className="brand" to="/dashboard">TaskFlow</Link>
-        <div className="account-header-actions">
-          <Link className="text-button account-back-link" to="/dashboard">Back to workspace</Link>
-          <button className="text-button" type="button" onClick={signOut}>Sign out</button>
-        </div>
-      </header>
+    <div className="account-page">
       <div className="account-content">
-        <p className="eyebrow">YOUR ACCOUNT</p>
-        <h1>Personal details &amp; security</h1>
-        <p className="intro">Update your contact details and keep your password secure. Workspace role and permissions are managed separately.</p>
+        <PageHeader
+          eyebrow="YOUR ACCOUNT"
+          title="Personal details & security"
+          description="Update your contact details and keep your password secure. Workspace role and permissions are managed separately."
+          breadcrumbs={[
+            { label: 'Settings', to: '/account' },
+            { label: 'Account' },
+          ]}
+        />
 
         <section className="account-card" aria-labelledby="profile-heading">
           <h2 id="profile-heading">Personal details</h2>
@@ -163,6 +158,6 @@ export default function AccountPage() {
           </form>
         </section>
       </div>
-    </main>
+    </div>
   );
 }

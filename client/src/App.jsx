@@ -1,11 +1,13 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { AuthProvider, useAuth } from './auth/AuthContext';
+import AppLayout from './components/AppLayout';
 import DashboardPage from './pages/DashboardPage';
 import { api } from './services/api';
 import './App.css';
 
 const AccountPage = lazy(() => import('./pages/AccountPage'));
+const InventoryPage = lazy(() => import('./pages/InventoryPage'));
 const ResourceRequestsPage = lazy(() => import('./pages/ResourceRequestsPage'));
 
 function AuthLayout({ title, children, footer }) {
@@ -417,62 +419,41 @@ function AppRoutes() {
       <Route path="/accept-invitation" element={<AcceptInvitationPage />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
       <Route path="/reset-password" element={<ResetPasswordPage />} />
-      <Route
-        path="/dashboard"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/tasks"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/at-risk"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/projects"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/projects/:projectId"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/team"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/capacity"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/performance"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/leave"
-        element={<ProtectedRoute><DashboardPage /></ProtectedRoute>}
-      />
-      <Route
-        path="/account"
-        element={(
-          <ProtectedRoute>
+      <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/tasks" element={<DashboardPage />} />
+        <Route path="/at-risk" element={<DashboardPage />} />
+        <Route path="/projects" element={<DashboardPage />} />
+        <Route path="/projects/:projectId" element={<DashboardPage />} />
+        <Route path="/team" element={<DashboardPage />} />
+        <Route path="/capacity" element={<DashboardPage />} />
+        <Route path="/performance" element={<DashboardPage />} />
+        <Route path="/leave" element={<DashboardPage />} />
+        <Route
+          path="/account"
+          element={(
             <Suspense fallback={<main className="loading-page">Loading account…</main>}>
               <AccountPage />
             </Suspense>
-          </ProtectedRoute>
-        )}
-      />
-      <Route
-        path="/resources"
-        element={(
-          <ProtectedRoute>
+          )}
+        />
+        <Route
+          path="/resources"
+          element={(
             <Suspense fallback={<main className="loading-page">Loading resources…</main>}>
               <ResourceRequestsPage />
             </Suspense>
-          </ProtectedRoute>
-        )}
-      />
+          )}
+        />
+        <Route
+          path="/inventory"
+          element={(
+            <Suspense fallback={<main className="loading-page">Loading inventory…</main>}>
+              <InventoryPage />
+            </Suspense>
+          )}
+        />
+      </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

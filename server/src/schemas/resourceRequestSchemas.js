@@ -60,6 +60,20 @@ export const updateResourceRequestSchema = z
     rejectSecrets(data, context);
   });
 
+export const resourceSubmissionSchema = z
+  .object({
+    responseMessage: text.max(1000).optional().default(''),
+  })
+  .superRefine((data, context) => {
+    if (includesSecret(data.responseMessage)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['responseMessage'],
+        message: 'Do not include passwords, API keys, tokens, or other credentials',
+      });
+    }
+  });
+
 export const listResourceRequestsQuerySchema = z.object({
   status: z.enum([
     'draft',

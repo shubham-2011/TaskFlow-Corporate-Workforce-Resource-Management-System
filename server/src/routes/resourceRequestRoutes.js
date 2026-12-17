@@ -23,6 +23,7 @@ import {
   resourceOrderSchema,
   resourceReceiptSchema,
   updateResourceRequestSchema,
+  resourceSubmissionSchema,
 } from '../schemas/resourceRequestSchemas.js';
 
 const router = Router({ mergeParams: true });
@@ -30,7 +31,7 @@ const router = Router({ mergeParams: true });
 router.get('/', requireWorkspaceRole(), validateQuery(listResourceRequestsQuerySchema), listResourceRequestsController);
 router.post('/', requireWorkspaceRole(), validateBody(createResourceRequestSchema), idempotency, createResourceRequestController);
 router.get('/:requestId/events', requireWorkspaceRole(), listResourceRequestEventsController);
-router.post('/:requestId/submissions', requireWorkspaceRole(), idempotency, submitResourceRequestController);
+router.post('/:requestId/submissions', requireWorkspaceRole(), validateBody(resourceSubmissionSchema), idempotency, submitResourceRequestController);
 router.post('/:requestId/decisions', requireWorkspaceRole(), validateBody(resourceDecisionSchema), idempotency, decideResourceRequestController);
 router.post('/:requestId/orders', requireWorkspaceRole(), validateBody(resourceOrderSchema), idempotency, orderResourceRequestController);
 router.post('/:requestId/receipts', requireWorkspaceRole(), validateBody(resourceReceiptSchema), idempotency, receiveResourceRequestController);

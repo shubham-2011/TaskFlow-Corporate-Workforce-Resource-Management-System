@@ -15,9 +15,21 @@ const WEEKDAYS = [
   { value: 0, label: 'Sun' },
 ];
 
+function formatWindowDate(value) {
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
 export default function CapacityPlanningPanel({ workspaceId, members, role, user }) {
   const isWorkspaceAdmin = ['super_admin', 'owner'].includes(role);
   const canManageSchedules = isWorkspaceAdmin || role === 'manager';
+  const manageableMembers = members.filter((member) => (
+    isWorkspaceAdmin
+    || member.user.id === user?.id
+    || (role === 'manager' && member.role === 'employee' && member.managerId === user?.id)
+  ));
 
   const [workload, setWorkload] = useState(null);
   const [schedules, setSchedules] = useState([]);
@@ -134,6 +146,12 @@ export default function CapacityPlanningPanel({ workspaceId, members, role, user
     }));
   }
 
+  function scheduleFor(userId) {
+    return schedules.find((schedule) => schedule.userId === userId)
+      ?? schedules.find((schedule) => schedule.userId === null)
+      ?? null;
+  }
+
   return (
     <section className="phase-subpanel" aria-labelledby="capacity-heading">
       <div className="panel-heading">
@@ -154,30 +172,90 @@ export default function CapacityPlanningPanel({ workspaceId, members, role, user
       ) : (
         <>
           <div className="phase-grid">
-            {(workload?.data ?? []).map((member) => (
-              <article className="phase-card" key={member.userId}>
-                <div className="handover-card-head">
-                  <strong>{member.name}</strong>
-                  <span className="role-badge">
-                    {member.dataStatus === 'sufficient' && member.workloadPercent !== null
-                      ? `${member.workloadPercent}% load`
-                      : 'Insufficient data'}
-                  </span>
-                </div>
-                <p className="muted-copy">
-                  Available: {member.availableHours}h (sched {member.scheduledHours}h − hol {member.holidayHours}h − leave {member.approvedLeaveHours}h)
-                </p>
-                <p className="muted-copy">
-                  Assigned effort: {member.assignedHours}h across {member.openTasks} open task(s)
-                  {member.missingEstimateCount > 0 && ` · ${member.missingEstimateCount} missing estimate(s)`}
-                </p>
-                {member.skills.length > 0 && (
-                  <p className="muted-copy">
-                    Skills: {member.skills.map((skill) => skill.name).join(', ')}
-                  </p>
-                )}
-              </article>
-            ))}
+            {(workload?.data ?? []).length === 0 ? (
+              <p className="empty-state">No workforce workload records are available for this role.</p>
+            ) : (
+              (workload?.data ?? []).map((member) => {
+                const schedule = scheduleFor(member.userId);
+                const hasKnownLoad = member.dataStatus === 'sufficient'
+                  && member.workloadPercent !== null;
+                const loadWidth = hasKnownLoad
+                  ? `${Math.max(0, Math.min(member.workloadPercent, 100))}%`
+                  : '0%';
+                return (
+                  <article className="phase-card workforce-capacity-card" key={member.userId}>
+                    <div className="handover-card-head">
+                      <div>
+                        <strong>{member.name}</strong>
+                        <span className="workforce-member-role">
+                          {member.jobTitle || member.role?.replace(/_/g, ' ') || 'Workspace member'}
+                        </span>
+                      </div>
+                      <span className={`capacity-data-badge${hasKnownLoad ? ' is-sufficient' : ' is-insufficient'}`}>
+                        {hasKnownLoad ? `${member.workloadPercent}% load` : 'Insufficient data'}
+                      </span>
+                    </div>
+                    {hasKnownLoad && (
+                      <div
+                        className={`capacity-load-track${member.workloadPercent > 100 ? ' is-over-capacity' : ''}`}
+                        role="img"
+                        aria-label={`${member.workloadPercent}% workload`}
+                      >
+                        <span style={{ width: loadWidth }} />
+                      </div>
+                    )}
+                    <div className="workforce-capacity-metrics">
+                      <div>
+                        <span>Available</span>
+                        <strong>{member.availableHours}h</strong>
+                      </div>
+                      <div>
+                        <span>Known assigned effort</span>
+                        <strong>{member.assignedHours}h</strong>
+                      </div>
+                      <div>
+                        <span>Open tasks</span>
+                        <strong>{member.openTasks}</strong>
+                      </div>
+                    </div>
+                    <p className="muted-copy">
+                      {member.scheduleConfigured && schedule
+                        ? `${schedule.userId ? 'Member schedule' : 'Workspace default'} · ${schedule.workingDays.map((day) => WEEKDAYS.find((item) => item.value === day)?.label ?? day).join(', ')} · ${schedule.hoursPerDay}h/day`
+                        : 'No schedule details available; capacity may be insufficient.'}
+                    </p>
+                    <p className="muted-copy">
+                      {member.scheduledHours}h scheduled − {member.holidayHours}h holidays − {member.approvedLeaveHours}h approved leave
+                      {workload?.window?.from && workload?.window?.to
+                        ? ` · ${formatWindowDate(workload.window.from)}–${formatWindowDate(workload.window.to)}`
+                        : ''}
+                    </p>
+                    {member.missingEstimateCount > 0 && (
+                      <p className="capacity-data-warning">
+                        {member.missingEstimateCount} open task(s) have no effort estimate; assigned effort is incomplete.
+                      </p>
+                    )}
+                    {member.blockedTasks > 0 && (
+                      <p className="muted-copy">{member.blockedTasks} blocked task(s)</p>
+                    )}
+                    <div className="workforce-skill-list">
+                      <strong>Skills</strong>
+                      {member.skills?.length ? (
+                        <ul>
+                          {member.skills.map((skill) => (
+                            <li key={skill.name}>
+                              {skill.name} · level {skill.level}
+                              {skill.verified ? ' · verified' : ' · unverified'}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="capacity-data-warning">No skills recorded</span>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
+            )}
           </div>
 
           {canManageSchedules && (
@@ -191,7 +269,8 @@ export default function CapacityPlanningPanel({ workspaceId, members, role, user
                     onChange={(event) => setScheduleForm({ ...scheduleForm, userId: event.target.value })}
                   >
                     {isWorkspaceAdmin && <option value="">Workspace default</option>}
-                    {members.map((member) => (
+                    {!isWorkspaceAdmin && <option value="">Select yourself or a direct report</option>}
+                    {manageableMembers.map((member) => (
                       <option key={member.user.id} value={member.user.id}>{member.user.name}</option>
                     ))}
                   </select>
@@ -222,7 +301,13 @@ export default function CapacityPlanningPanel({ workspaceId, members, role, user
                 ))}
               </div>
               <div className="form-actions">
-                <button className="primary-button compact-button" type="submit">Save schedule</button>
+                <button
+                  className="primary-button compact-button"
+                  type="submit"
+                  disabled={!isWorkspaceAdmin && !scheduleForm.userId}
+                >
+                  Save schedule
+                </button>
               </div>
               {schedules.length > 0 && (
                 <p className="muted-copy">
@@ -286,7 +371,7 @@ export default function CapacityPlanningPanel({ workspaceId, members, role, user
                     value={skillForm.memberId}
                     onChange={(event) => setSkillForm({ ...skillForm, memberId: event.target.value })}
                   >
-                    {members.map((member) => (
+                    {manageableMembers.map((member) => (
                       <option key={member.user.id} value={member.user.id}>{member.user.name}</option>
                     ))}
                   </select>

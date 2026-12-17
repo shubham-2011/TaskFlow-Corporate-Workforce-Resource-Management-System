@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import ApprovalDelegationsPanel from '../components/ApprovalDelegationsPanel';
-import InventoryProcurementPanel from '../components/InventoryProcurementPanel';
 import NotificationInbox from '../components/NotificationInbox';
+import PageHeader from '../components/PageHeader';
+import ResourceRequestDetailsDrawer from '../components/ResourceRequestDetailsDrawer';
+import UnifiedLeaveApprovals from '../components/UnifiedLeaveApprovals';
+import { useWorkspace } from '../components/AppLayout';
 import { api } from '../services/api';
 
 const categories = [
@@ -27,6 +30,8 @@ const statuses = {
   cancelled: 'Cancelled',
 };
 
+const credentialPattern = /(?:password|api[-_ ]?key|secret|access[-_ ]?token|credential)\s*[:=]\s*\S+/i;
+
 function requestMessage(error) {
   const apiError = error.response?.data?.error;
   const details = Array.isArray(apiError?.details)
@@ -43,6 +48,16 @@ function requestMessage(error) {
 
 function requestEtag(request) {
   return `"resource-${request._id}-v${request.version}"`;
+}
+
+function containsCredentialPattern(value) {
+  return credentialPattern.test(value ?? '');
+}
+
+function safeRequestText(value) {
+  return containsCredentialPattern(value)
+    ? 'Hidden because this text may contain a credential.'
+    : value;
 }
 
 function toRequestBody(form) {
@@ -75,26 +90,32 @@ function emptyForm() {
 
 export default function ResourceRequestsPage() {
   const { user } = useAuth();
-  const [workspaces, setWorkspaces] = useState([]);
-  const [workspaceId, setWorkspaceId] = useState('');
+  const {
+    workspaces,
+    workspaceId,
+    workspace: activeWorkspace,
+    workspaceLoading,
+    workspaceError,
+  } = useWorkspace();
   const [requests, setRequests] = useState([]);
+  const [requestPagination, setRequestPagination] = useState({ page: 1, totalPages: 1, total: 0 });
   const [projects, setProjects] = useState([]);
   const [tasks, setTasks] = useState([]);
   const [form, setForm] = useState(emptyForm);
   const [editingRequest, setEditingRequest] = useState(null);
+  const [selectedRequest, setSelectedRequest] = useState(null);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [page, setPage] = useState(1);
   const [comments, setComments] = useState({});
+  const [informationResponses, setInformationResponses] = useState({});
   const [fulfillmentDetails, setFulfillmentDetails] = useState({});
   const [orderDrafts, setOrderDrafts] = useState({});
-  const [events, setEvents] = useState({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [busyRequestId, setBusyRequestId] = useState('');
-  const activeWorkspace = useMemo(
-    () => workspaces.find((workspace) => workspace.id === workspaceId),
-    [workspaces, workspaceId],
-  );
   const role = activeWorkspace?.role;
   const canRelateAnyTask = ['super_admin', 'owner', 'manager'].includes(role);
   const visibleTasks = tasks.filter((task) => (
@@ -107,12 +128,31 @@ export default function ResourceRequestsPage() {
   ));
 
   useEffect(() => {
+    if (workspaceLoading) return undefined;
+    if (!workspaceId) {
+      setRequests([]);
+      setRequestPagination({ page: 1, totalPages: 1, total: 0 });
+      setPage(1);
+      setProjects([]);
+      setTasks([]);
+      setLoading(false);
+      return undefined;
+    }
     let active = true;
-    api.get('/workspaces')
+    setLoading(true);
+    setError('');
+    api.get(`/workspaces/${workspaceId}/resource-requests`, {
+      params: {
+        page,
+        limit: 20,
+        ...(statusFilter ? { status: statusFilter } : {}),
+        ...(categoryFilter ? { category: categoryFilter } : {}),
+      },
+    })
       .then(({ data }) => {
         if (!active) return;
-        setWorkspaces(data.data);
-        setWorkspaceId((current) => current || data.data[0]?.id || '');
+        setRequests(data.data);
+        setRequestPagination(data.pagination ?? { page, totalPages: 1, total: data.data.length });
       })
       .catch((loadError) => {
         if (active) setError(requestMessage(loadError));
@@ -123,63 +163,68 @@ export default function ResourceRequestsPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [workspaceId, workspaceLoading, page, statusFilter, categoryFilter]);
 
   useEffect(() => {
+    if (workspaceLoading) return undefined;
     if (!workspaceId) {
-      setRequests([]);
       setProjects([]);
       setTasks([]);
       return undefined;
     }
     let active = true;
-    setLoading(true);
     Promise.all([
-      api.get(`/workspaces/${workspaceId}/resource-requests`, { params: { limit: 100 } }),
       api.get(`/workspaces/${workspaceId}/projects`, { params: { limit: 100 } }),
       api.get(`/workspaces/${workspaceId}/tasks`, { params: { limit: 100 } }),
     ])
-      .then(([requestResponse, projectResponse, taskResponse]) => {
+      .then(([projectResponse, taskResponse]) => {
         if (!active) return;
-        setRequests(requestResponse.data.data);
         setProjects(projectResponse.data.data);
         setTasks(taskResponse.data.data);
-        setError('');
       })
       .catch((loadError) => {
         if (active) setError(requestMessage(loadError));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [workspaceId]);
+  }, [workspaceId, workspaceLoading]);
 
   async function refreshRequests() {
     const { data } = await api.get(`/workspaces/${workspaceId}/resource-requests`, {
-      params: { limit: 100 },
+      params: {
+        page,
+        limit: 20,
+        ...(statusFilter ? { status: statusFilter } : {}),
+        ...(categoryFilter ? { category: categoryFilter } : {}),
+      },
     });
     setRequests(data.data);
+    setRequestPagination(data.pagination ?? { page, totalPages: 1, total: data.data.length });
   }
 
   function startEditing(request) {
     setEditingRequest(request);
+    const hiddenSensitiveText = containsCredentialPattern(request.description)
+      || containsCredentialPattern(request.businessJustification);
     setForm({
       category: categories.some((category) => category.value === request.category)
         ? request.category
         : 'other',
-      description: request.description,
+      description: containsCredentialPattern(request.description) ? '' : request.description,
       quantity: String(request.quantity),
-      businessJustification: request.businessJustification,
+      businessJustification: containsCredentialPattern(request.businessJustification)
+        ? ''
+        : request.businessJustification,
       requiresPurchase: Boolean(request.requiresPurchase),
       estimatedCost: request.estimatedCost != null ? String(request.estimatedCost) : '',
       neededBy: request.neededBy ? request.neededBy.slice(0, 10) : '',
       projectId: request.projectId ?? '',
       taskId: request.taskId ?? '',
     });
-    setError('');
+    setError(hiddenSensitiveText
+      ? 'Existing request text that may contain credentials was hidden. Replace it with non-sensitive text before saving.'
+      : '');
     setNotice('');
   }
 
@@ -192,6 +237,13 @@ export default function ResourceRequestsPage() {
     event.preventDefault();
     setError('');
     setNotice('');
+    if (
+      containsCredentialPattern(form.description)
+      || containsCredentialPattern(form.businessJustification)
+    ) {
+      setError('Do not enter passwords, API keys, tokens, secrets, or credentials in a resource request.');
+      return;
+    }
     setSaving(true);
     try {
       if (editingRequest) {
@@ -220,6 +272,12 @@ export default function ResourceRequestsPage() {
   async function runAction(request, action, body = {}) {
     setError('');
     setNotice('');
+    if (Object.values(body).some((value) => (
+      typeof value === 'string' && containsCredentialPattern(value)
+    ))) {
+      setError('Do not enter passwords, API keys, tokens, secrets, or credentials in workflow comments or details.');
+      return false;
+    }
     setBusyRequestId(request._id);
     try {
       await api.post(
@@ -252,55 +310,29 @@ export default function ResourceRequestsPage() {
     }
   }
 
-  async function loadEvents(request) {
-    setBusyRequestId(request._id);
-    setError('');
-    try {
-      const { data } = await api.get(
-        `/workspaces/${workspaceId}/resource-requests/${request._id}/events`,
-      );
-      setEvents((current) => ({ ...current, [request._id]: data.data }));
-    } catch (eventError) {
-      setError(requestMessage(eventError));
-    } finally {
-      setBusyRequestId('');
-    }
-  }
-
   function canReview(request) {
     return (role === 'super_admin' && ['manager_review', 'it_review', 'finance_review'].includes(request.status))
-      || (request.status === 'manager_review' && role === 'manager' && request.managerId === user?.id)
+      // The server only includes direct or actively delegated manager reviews in this role-scoped list.
+      || (request.status === 'manager_review' && role === 'manager')
       || (request.status === 'it_review' && role === 'it_admin')
       || (request.status === 'finance_review' && ['finance', 'procurement'].includes(role));
   }
 
   return (
-    <main className="account-page resource-page">
-      <header className="account-header">
-        <Link className="brand" to="/dashboard">TaskFlow</Link>
-        <div className="account-header-actions">
-          {workspaces.length > 1 && (
-            <label className="workspace-picker">
-              <span className="sr-only">Active workspace</span>
-              <select value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>
-                {workspaces.map((workspace) => (
-                  <option key={workspace.id} value={workspace.id}>{workspace.name}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <Link className="text-button account-back-link" to="/dashboard">Back to workspace</Link>
-        </div>
-      </header>
+    <div className="account-page resource-page">
       <div className="account-content">
-        <p className="eyebrow">WORKPLACE RESOURCES</p>
-        <h1>Resource requests</h1>
-        <p className="intro">
-          Request hardware, software, access, or cloud resources. Approval is separate from fulfilment.
-          Never enter passwords, API keys, or other credentials here.
-        </p>
+        <PageHeader
+          eyebrow="WORKPLACE RESOURCES"
+          title="Resource requests"
+          description="Request hardware, software, access, or cloud resources. Approval is separate from fulfilment. Never enter passwords, API keys, or other credentials here."
+          breadcrumbs={[
+            { label: activeWorkspace?.name ?? 'Workspace', to: '/dashboard' },
+            { label: 'Resource requests' },
+          ]}
+          actions={<Link className="secondary-button" to="/inventory">Inventory &amp; procurement</Link>}
+        />
         {activeWorkspace && <NotificationInbox workspaceId={workspaceId} />}
-        {workspaces.length === 0 && !loading && (
+        {!workspaceError && workspaces.length === 0 && !loading && (
           <p className="empty-state">Join a workspace before requesting resources.</p>
         )}
         {error && <p className="form-error" role="alert">{error}</p>}
@@ -308,6 +340,48 @@ export default function ResourceRequestsPage() {
 
         {activeWorkspace && (
           <>
+            <section className="resource-overview-grid" aria-label="Resource request overview">
+              <article className="resource-overview-card">
+                <span>Matching requests</span>
+                <strong>{loading ? '—' : requestPagination.total}</strong>
+                <small>Across your available request list</small>
+              </article>
+              <article className="resource-overview-card">
+                <span>Manager reviews</span>
+                <strong>{loading ? '—' : requests.filter((request) => request.status === 'manager_review' && canReview(request)).length}</strong>
+                <small>On this page</small>
+              </article>
+              <article className="resource-overview-card">
+                <span>IT reviews</span>
+                <strong>{loading ? '—' : requests.filter((request) => request.status === 'it_review' && canReview(request)).length}</strong>
+                <small>On this page</small>
+              </article>
+              <article className="resource-overview-card">
+                <span>Finance / procurement</span>
+                <strong>{loading ? '—' : requests.filter((request) => request.status === 'finance_review' && canReview(request)).length}</strong>
+                <small>On this page</small>
+              </article>
+            </section>
+
+            <section className="account-card resource-process-card" aria-labelledby="resource-process-heading">
+              <div>
+                <h2 id="resource-process-heading">Approval and fulfilment flow</h2>
+                <p className="account-help">Approval decisions are separate from purchasing, receiving, and IT fulfilment. Stages only apply when relevant to the request.</p>
+              </div>
+              <ol className="resource-process-steps">
+                <li className="is-approval">Employee request</li>
+                <li className="is-approval">Manager review</li>
+                <li className="is-approval">IT review</li>
+                <li className="is-approval">Finance / procurement</li>
+                <li className="is-fulfillment">Ordering</li>
+                <li className="is-fulfillment">Receiving</li>
+                <li className="is-fulfillment">IT allocation</li>
+                <li className="is-fulfillment">Fulfilment</li>
+              </ol>
+            </section>
+
+            <UnifiedLeaveApprovals workspaceId={workspaceId} user={user} role={role} />
+
             <section className="account-card" aria-labelledby="resource-form-heading">
               <h2 id="resource-form-heading">{editingRequest ? 'Edit request' : 'New resource request'}</h2>
               <form className="account-form resource-form" onSubmit={saveDraft}>
@@ -321,6 +395,9 @@ export default function ResourceRequestsPage() {
                     <option key={category.value} value={category.value}>{category.label}</option>
                   ))}
                 </select>
+                <p className="resource-form-help">
+                  The current API supports hardware, software/licence, access, cloud, and other. API licences and training do not have separate category values.
+                </p>
                 <label htmlFor="resource-description">What do you need?</label>
                 <input
                   id="resource-description"
@@ -417,10 +494,42 @@ export default function ResourceRequestsPage() {
             <section className="account-card resource-list" aria-labelledby="resource-list-heading">
               <div className="resource-list-heading">
                 <div>
-                  <h2 id="resource-list-heading">Requests and review queue</h2>
-                  <p className="account-help">Your requests, assigned manager reviews, and IT actions appear here according to your workspace role.</p>
+                  <h2 id="resource-list-heading">Resource requests and approvals</h2>
+                  <p className="account-help">Your requests and role-authorized review or fulfilment work appear here. Request priority is not provided by the current API.</p>
                 </div>
-                <span className="task-count">{requests.length} shown</span>
+                <span className="task-count">{requestPagination.total} total</span>
+              </div>
+              <div className="resource-filter-bar">
+                <label>
+                  <span>Status</span>
+                  <select
+                    value={statusFilter}
+                    onChange={(event) => {
+                      setStatusFilter(event.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="">All statuses</option>
+                    {Object.entries(statuses).map(([value, label]) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>Category</span>
+                  <select
+                    value={categoryFilter}
+                    onChange={(event) => {
+                      setCategoryFilter(event.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="">All categories</option>
+                    {categories.map((category) => (
+                      <option key={category.value} value={category.value}>{category.label}</option>
+                    ))}
+                  </select>
+                </label>
               </div>
               {loading ? (
                 <p className="empty-state">Loading resource requests…</p>
@@ -436,20 +545,33 @@ export default function ResourceRequestsPage() {
                       <article className="resource-request-card" key={request._id}>
                         <div className="resource-card-heading">
                           <div>
-                            <strong>{request.description}</strong>
+                            <strong>{safeRequestText(request.description)}</strong>
                             <span>{request.requesterName} · {categories.find((item) => item.value === request.category)?.label ?? 'Other'} · Qty {request.quantity}</span>
                           </div>
                           <span className={`leave-status resource-status-${request.status}`}>
                             {statuses[request.status] ?? request.status}
                           </span>
                         </div>
-                        <p>{request.businessJustification}</p>
+                        <p>{safeRequestText(request.businessJustification)}</p>
                         <div className="resource-meta">
                           {request.neededBy && <span>Needed by {new Date(request.neededBy).toLocaleDateString()}</span>}
+                          {request.estimatedCost != null && <span>Estimated cost: {request.estimatedCost}</span>}
                           {request.projectName && <span>Project: {request.projectName}</span>}
                           {request.taskTitle && <span>Task: {request.taskTitle}</span>}
                           {request.managerName && <span>Manager: {request.managerName}</span>}
+                          {request.requiresPurchase && <span>Purchase required</span>}
                         </div>
+                        {role === 'manager' && request.status === 'manager_review' && request.managerId !== user?.id && (
+                          <span className="delegated-review-label">Delegated manager review</span>
+                        )}
+                        <button
+                          className="text-button"
+                          type="button"
+                          disabled={rowBusy}
+                          onClick={() => setSelectedRequest(request)}
+                        >
+                          Details &amp; approval timeline
+                        </button>
                         {isOwner && ['draft', 'needs_information'].includes(request.status) && (
                           <button
                             className="text-button"
@@ -462,14 +584,44 @@ export default function ResourceRequestsPage() {
                         )}
                         <div className="resource-actions">
                           {isOwner && ['draft', 'needs_information'].includes(request.status) && (
-                            <button
-                              className="secondary-button"
-                              type="button"
-                              disabled={rowBusy}
-                              onClick={() => runAction(request, 'submissions')}
-                            >
-                              {request.status === 'draft' ? 'Submit request' : 'Update & resubmit'}
-                            </button>
+                            request.status === 'needs_information' ? (
+                              <div className="resource-information-response-form">
+                                <textarea
+                                  aria-label={`Response to information request for ${request.description}`}
+                                  maxLength={1000}
+                                  rows={2}
+                                  placeholder="Write a response to the reviewer"
+                                  value={informationResponses[request._id] ?? ''}
+                                  onChange={(event) => setInformationResponses({
+                                    ...informationResponses,
+                                    [request._id]: event.target.value,
+                                  })}
+                                />
+                                <button
+                                  className="secondary-button"
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={async () => {
+                                    if (await runAction(request, 'submissions', {
+                                      responseMessage: informationResponses[request._id] ?? '',
+                                    })) {
+                                      setInformationResponses((current) => ({ ...current, [request._id]: '' }));
+                                    }
+                                  }}
+                                >
+                                  Send response &amp; resubmit
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                className="secondary-button"
+                                type="button"
+                                disabled={rowBusy}
+                                onClick={() => runAction(request, 'submissions')}
+                              >
+                                Submit request
+                              </button>
+                            )
                           )}
                           {isOwner && ['draft', 'manager_review', 'needs_information'].includes(request.status) && (
                             <button
@@ -616,38 +768,50 @@ export default function ResourceRequestsPage() {
                                 </button>
                               </div>
                             )}
-                          <button
-                            className="text-button"
-                            type="button"
-                            disabled={rowBusy}
-                            onClick={() => loadEvents(request)}
-                          >
-                            {events[request._id] ? 'Refresh history' : 'View history'}
-                          </button>
                         </div>
-                        {events[request._id] && (
-                          <ol className="resource-history">
-                            {events[request._id].map((event) => (
-                              <li key={event.id}>
-                                <strong>{event.actorName}</strong> · {event.action.replace(/_/g, ' ')}
-                                {event.delegatedFromName && ` on behalf of ${event.delegatedFromName}`}
-                                {event.isOverride && ' (admin override)'}
-                                {event.comment && <span>{event.comment}</span>}
-                                <time>{new Date(event.createdAt).toLocaleString()}</time>
-                              </li>
-                            ))}
-                          </ol>
-                        )}
                       </article>
                     );
                   })}
                 </div>
               )}
+              {requestPagination.totalPages > 1 && (
+                <div className="resource-pagination" aria-label="Resource request pages">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={page <= 1 || loading}
+                    onClick={() => setPage((value) => value - 1)}
+                  >
+                    Previous
+                  </button>
+                  <span>Page {page} of {requestPagination.totalPages}</span>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={page >= requestPagination.totalPages || loading}
+                    onClick={() => setPage((value) => value + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
             </section>
-            <InventoryProcurementPanel workspaceId={workspaceId} role={role} />
+            {selectedRequest && (
+              <ResourceRequestDetailsDrawer
+                request={selectedRequest}
+                workspaceId={workspaceId}
+                onClose={() => setSelectedRequest(null)}
+                canEdit={selectedRequest.requesterId === user?.id}
+                onEdit={() => {
+                  startEditing(selectedRequest);
+                  setSelectedRequest(null);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              />
+            )}
           </>
         )}
       </div>
-    </main>
+    </div>
   );
 }
